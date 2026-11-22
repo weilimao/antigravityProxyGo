@@ -102,11 +102,16 @@ func firstNonShortCredential(req *http.Request) string {
 	return ""
 }
 
-// ExtractSessionKey 提取会话 Key。优先级: Authorization Bearer > 凭证头(X-Api-Key 等) > Socket 远程端口
+// ExtractSessionKey 提取会话 Key。
+// 优先级: Antigravity 稳定基键(Bearer ya29. 或免登原生客户端) > 长期凭证头(Bearer/X-Api-Key 等) > Socket 来源 IP。
 func (r *Router) ExtractSessionKey(req *http.Request, reqBody []byte) string {
 	baseKey := ""
 	authHeader := req.Header.Get("Authorization")
-	if strings.HasPrefix(authHeader, "Bearer ") && len(authHeader) > 10 {
+	if isAntigravityClientRequest(req) {
+		// Google OAuth2 Access Token (ya29.) 约每 1 小时刷新一次，不可做哈希前缀，
+		// 统一收敛为与客户端来源绑定的稳定基键 ("ag" 或 "ag@<host>")，避免同会话中途漂移换号。
+		baseKey = antigravityBaseKey(req)
+	} else if strings.HasPrefix(authHeader, "Bearer ") && len(authHeader) > 10 {
 		baseKey = authKeyHash(authHeader[7:])
 	} else if tok := firstNonShortCredential(req); tok != "" {
 		// Anthropic SDK / Google 风格 / 分发客户端自定义凭证头兜底:杜绝 X-Api-Key 等凭证鉴权的
@@ -129,74 +134,36 @@ func (r *Router) ExtractSessionKey(req *http.Request, reqBody []byte) string {
 	if len(reqBody) > 0 {
 		bodyStr := string(reqBody)
 
-		// 0. 伴生/守护性请求防碎片化：对于后台安全审查、监控、网页检索等伴生调用，不提取临时随机单次 ID，直接返回 baseKey 触发亲和性收敛
-		if reCompanionRequest.MatchString(bodyStr) {
+		// 优先走 JSON 结构化提取（对齐 language_server.exe 官方协议，免受对话文本字面量污染）
+		if suffix, handled := extractStructuredSessionSuffix(reqBody, bodyStr); handled {
+			if suffix != "" {
+				return baseKey + ":" + suffix
+			}
 			return baseKey
 		}
 
-		// 1. 最高优先级：提取显式业务会话/轨迹/智能体 ID (Antigravity/Gemini-CLI 原生规范: agent/<conv-id>/...)
-		matchAgent := reAgentReqID.FindStringSubmatch(bodyStr)
-		if len(matchAgent) > 1 && !isNumericID(matchAgent[1]) {
+		// 非法/截断 JSON 兜底：保留历史预编译正则提取链
+		if reCompanionRequest.MatchString(bodyStr) {
+			return baseKey
+		}
+		if matchReqID := reStructuredReqID.FindStringSubmatch(bodyStr); len(matchReqID) > 1 {
+			if suffix, isComp := parseAntigravityRequestID(matchReqID[1]); isComp {
+				return baseKey
+			} else if suffix != "" {
+				return baseKey + ":" + suffix
+			}
+		}
+		if matchAgent := reAgentReqID.FindStringSubmatch(bodyStr); len(matchAgent) > 1 && !isNumericID(matchAgent[1]) {
 			return baseKey + ":" + formatSessionSuffix(matchAgent[1])
 		}
-
-		// 2. 次优先提取显式 conversationId
-		matchConv := reConvID.FindStringSubmatch(bodyStr)
-		if len(matchConv) > 1 && !isNumericID(matchConv[1]) {
+		if matchConv := reConvID.FindStringSubmatch(bodyStr); len(matchConv) > 1 && !isNumericID(matchConv[1]) {
 			return baseKey + ":" + formatSessionSuffix(matchConv[1])
 		}
-
-		// 3. 第三优先：提取本地工作区 brain / artifacts 路径中的会话 UUID (Antigravity 本地工作区特征)
-		matchBrain := reBrainPath.FindStringSubmatch(bodyStr)
-		if len(matchBrain) > 1 && !isNumericID(matchBrain[1]) {
+		if matchBrain := reBrainPath.FindStringSubmatch(bodyStr); len(matchBrain) > 1 && !isNumericID(matchBrain[1]) {
 			return baseKey + ":" + formatSessionSuffix(matchBrain[1])
 		}
-
-		// 4. 第四优先：提取显式会话 sessionId (严格过滤客户端全局长整数/负数遥测编号，如 -3750763034362895579)
-		matchSession := reSessionID.FindStringSubmatch(bodyStr)
-		if len(matchSession) > 1 && !isNumericID(matchSession[1]) {
+		if matchSession := reSessionID.FindStringSubmatch(bodyStr); len(matchSession) > 1 && !isNumericID(matchSession[1]) {
 			return baseKey + ":" + formatSessionSuffix(matchSession[1])
-		}
-
-		// 5. 后备 JSON 反序列化解析双保险机制 (仅对稳定会话特征作提取，安全丢弃单次随机的临时 requestId)
-		var temp struct {
-			SessionID      interface{} `json:"sessionId"`
-			ConversationID string      `json:"conversationId"`
-			RequestID      string      `json:"requestId"`
-		}
-		if err := json.Unmarshal(reqBody, &temp); err == nil {
-			// (a) 优先解析并过滤带有前缀的轨迹级 requestId
-			if temp.RequestID != "" {
-				for _, prefix := range []string{"agent/", "trajectory/", "flow/"} {
-					if strings.HasPrefix(temp.RequestID, prefix) {
-						subParts := strings.Split(temp.RequestID, "/")
-						if len(subParts) > 1 && !isNumericID(subParts[1]) {
-							return baseKey + ":" + formatSessionSuffix(subParts[1])
-						}
-					}
-				}
-			}
-
-			// (b) 其次解析 conversationId
-			if temp.ConversationID != "" && !isNumericID(temp.ConversationID) {
-				return baseKey + ":" + formatSessionSuffix(temp.ConversationID)
-			}
-
-			// (c) 最后解析并转换 sessionId (同样过滤纯数字/静态长整数)
-			if temp.SessionID != nil {
-				var valStr string
-				switch v := temp.SessionID.(type) {
-				case string:
-					valStr = v
-				case float64:
-					valStr = fmt.Sprintf("%.0f", v)
-				case int64:
-					valStr = fmt.Sprintf("%d", v)
-				}
-				if valStr != "" && !isNumericID(valStr) {
-					return baseKey + ":" + formatSessionSuffix(valStr)
-				}
-			}
 		}
 	}
 
@@ -489,13 +456,41 @@ func (r *Router) GetOrAssignAccount(sessionKey string, availableAccounts []*acco
 		}
 	}
 
-	r.sessionMap[sessionKey] = SessionEntry{
-		AccountID:  assigned.ID,
-		LastActive: now,
+	// Antigravity 伴生裸键（如 acc:ag / prj:ag）在尚无活跃主对话时仅做临时负载分配，
+	// 严禁落盘写入 sessionMap[baseKey]，避免反向占号导致后续主对话到达时被迫切到多余账号。
+	// 普通第三方 SDK 的无后缀键（如 auth:acc:<hash> / sock:acc:<ip>）照常持久化以维持粘性。
+	if !(subSuffix == "" && isCompanionBaseKey(baseKey)) {
+		r.sessionMap[sessionKey] = SessionEntry{
+			AccountID:  assigned.ID,
+			LastActive: now,
+		}
+		r.scheduleSave()
 	}
-	r.scheduleSave()
 
 	return assigned
+}
+
+// TouchSession 在主对话请求成功完成时刷新活跃时间戳（仅对带子会话后缀且已存在的绑定生效），
+// 使紧随其后触发的伴生审查/监控请求（agent_monitoring / checkpoint）准确收敛至刚完成推理的对话账号。
+func (r *Router) TouchSession(sessionKey string) {
+	if r == nil || sessionKey == "" {
+		return
+	}
+	_, subSuffix := parseBaseSessionKey(sessionKey)
+	if subSuffix == "" {
+		return
+	}
+	now := time.Now().UnixNano() / int64(time.Millisecond)
+	r.Lock()
+	existing, found := r.sessionMap[sessionKey]
+	if found {
+		existing.LastActive = now
+		r.sessionMap[sessionKey] = existing
+	}
+	r.Unlock()
+	if found {
+		r.scheduleSave()
+	}
 }
 
 func (r *Router) ClearAllAndSave() int {

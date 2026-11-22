@@ -1,6 +1,7 @@
 package modelfetch
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -401,5 +402,132 @@ func TestGetCachedAccountsModels_MixedProbedAndUnprobed(t *testing.T) {
 	}
 	if len(resMap["acc-low"].MissingModels) != 1 || resMap["acc-low"].MissingModels[0] != "gemini-4-hydrogen-high" {
 		t.Errorf("acc-low expected MissingModels=[gemini-4-hydrogen-high], got %v", resMap["acc-low"].MissingModels)
+	}
+}
+
+func TestProbeAccountsModels_NoSharedFallbackProject(t *testing.T) {
+	tmpDir := t.TempDir()
+	mgr := account.NewManager()
+	mgr.Init(tmpDir)
+
+	mgr.AddAccount(&account.Account{
+		ID:          "acc-no-proj",
+		Email:       "noproj@example.com",
+		Provider:    "antigravity",
+		AccessToken: "tok-no-proj",
+		Enabled:     true,
+	})
+	mgr.AddAccount(&account.Account{
+		ID:          "acc-own-proj",
+		Email:       "ownproj@example.com",
+		Provider:    "antigravity",
+		ProjectID:   "my-private-proj-1",
+		AccessToken: "tok-own-proj",
+		Enabled:     true,
+	})
+
+	capturedBodies := make(map[string]map[string]interface{})
+	geminiInternalTransport = mockRTFunc(func(req *http.Request) (*http.Response, error) {
+		tok := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		rawBody, _ := io.ReadAll(req.Body)
+		var decoded map[string]interface{}
+		_ = json.Unmarshal(rawBody, &decoded)
+		capturedBodies[tok] = decoded
+
+		wHeader := make(http.Header)
+		wHeader.Set("Content-Type", "application/json")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     wHeader,
+			Body:       io.NopCloser(strings.NewReader(`{"models": {"gemini-3.8-flash": {}}}`)),
+		}, nil
+	})
+	t.Cleanup(func() {
+		geminiInternalTransport = nil
+	})
+
+	resp := ProbeAccountsModels(mgr, func(email string) string {
+		if email == "default" {
+			return "shared-default-proj-should-not-leak"
+		}
+		return ""
+	}, nil, "antigravity", nil)
+	if !resp.Success {
+		t.Fatalf("ProbeAccountsModels failed: %s", resp.Error)
+	}
+
+	if bodyNoProj := capturedBodies["tok-no-proj"]; len(bodyNoProj) != 0 {
+		t.Errorf("expected empty {} body for unconfigured account, got %v", bodyNoProj)
+	}
+	if bodyOwnProj := capturedBodies["tok-own-proj"]; bodyOwnProj["project"] != "my-private-proj-1" {
+		t.Errorf("expected own project 'my-private-proj-1', got %v", bodyOwnProj)
+	}
+}
+
+func TestAntigravityModels_ChannelFetchIsolatesOwnProject(t *testing.T) {
+	tmpDir := t.TempDir()
+	mgr := account.NewManager()
+	mgr.Init(tmpDir)
+
+	mgr.AddAccount(&account.Account{
+		ID:          "acc-ch-1",
+		Email:       "ch1@example.com",
+		Provider:    "antigravity",
+		ProjectID:   "favorable-synapse-ttvcb", // 历史误落盘的共享兜底值也必须被过滤
+		AccessToken: "tok-ch-1",
+		Enabled:     true,
+	})
+	mgr.AddAccount(&account.Account{
+		ID:          "acc-ch-2",
+		Email:       "ch2@example.com",
+		Provider:    "antigravity",
+		AccessToken: "tok-ch-2",
+		Enabled:     true,
+	})
+
+	SetStoredProjectResolver(func(email string) string {
+		switch email {
+		case "default":
+			return "global-default-proj"
+		case "ch2@example.com":
+			return "ch2-stored-project"
+		default:
+			return ""
+		}
+	})
+	t.Cleanup(func() {
+		SetStoredProjectResolver(nil)
+		geminiInternalTransport = nil
+	})
+
+	capturedBodies := make(map[string]map[string]interface{})
+	geminiInternalTransport = mockRTFunc(func(req *http.Request) (*http.Response, error) {
+		tok := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		rawBody, _ := io.ReadAll(req.Body)
+		var decoded map[string]interface{}
+		_ = json.Unmarshal(rawBody, &decoded)
+		capturedBodies[tok] = decoded
+
+		wHeader := make(http.Header)
+		wHeader.Set("Content-Type", "application/json")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     wHeader,
+			Body:       io.NopCloser(strings.NewReader(`{"models": {"gemini-4-neon-low": {}}}`)),
+		}, nil
+	})
+
+	models, err := FetchChannelAvailableModels(mgr, "antigravity")
+	if err != nil {
+		t.Fatalf("FetchChannelAvailableModels failed: %v", err)
+	}
+	if len(models) != 1 || models[0] != "gemini-4-neon-low" {
+		t.Fatalf("unexpected models: %v", models)
+	}
+	if b1 := capturedBodies["tok-ch-1"]; len(b1) != 0 {
+		t.Errorf("expected shared placeholder project on ch-1 to be stripped to {}, got %v", b1)
+	}
+	if b2 := capturedBodies["tok-ch-2"]; b2["project"] != "ch2-stored-project" {
+		t.Errorf("expected ch-2 own stored project 'ch2-stored-project', got %v", b2)
 	}
 }

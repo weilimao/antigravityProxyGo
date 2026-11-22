@@ -53,7 +53,7 @@
           class="w-full"
         />
         <p class="text-[11px] text-outline leading-relaxed" data-i18n="aiPricingDescModel">
-          点击开始生成后,将调用选定模型为「模型统计」中尚未登记单价的模型生成建议定价(USD/每百万 Tokens),生成完毕后可在表格中微调后确认添加。
+          点击开始生成后,将先联网核对公开价格目录(models.dev / OpenRouter),未收录的内部或衍生模型由所选模型推算(标「未联网」);如需触发 Gemini google_search 实时搜索,请切换「按账号生成 (Antigravity)」。
         </p>
       </div>
 

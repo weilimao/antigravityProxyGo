@@ -61,6 +61,11 @@ export function initQuotaRenderEvents(): void {
     }
 }
 
+function jitterDelay(minMs: number, spanMs: number): Promise<void> {
+    const waitMs = minMs + Math.floor(Math.random() * spanMs);
+    return new Promise(r => setTimeout(r, waitMs));
+}
+
 export async function refreshAllQuotas() {
     if (state.isRefreshingAll) return;
     state.isRefreshingAll = true;
@@ -101,7 +106,9 @@ export async function refreshAllQuotas() {
         // 调用会静默失败且无意义），避免历史死代码引发歧义。
         for (let i = 0; i < pendingBtns.length; i++) {
             pendingBtns[i].click();
-            await new Promise(r => setTimeout(r, 200));
+            if (i < pendingBtns.length - 1) {
+                await jitterDelay(180, 320);
+            }
         }
     } finally {
         await new Promise(r => setTimeout(r, 800));
@@ -214,7 +221,7 @@ export async function refreshAllAccountsQuotasSilently() {
             } catch (err) {
                 console.error(`[Silent Refresh] Failed to refresh quota for ${acc.email}:`, err);
             }
-            await new Promise(r => setTimeout(r, 100));
+            await jitterDelay(160, 340);
         }
         const accountsListEl = document.getElementById('accountsList');
         if (accountsListEl && state.callbacks.renderAccounts) {

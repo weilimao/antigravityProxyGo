@@ -1,7 +1,6 @@
 package modelfetch
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -231,79 +230,8 @@ func getGeminiTransport() http.RoundTripper {
 }
 
 func fetchGeminiInternalModels(acc *account.Account, ua string) ([]string, error) {
-	token := acc.GetAccessToken()
-	if token == "" {
-		return nil, fmt.Errorf("账号 AccessToken 为空")
-	}
-
-	projectID := strings.TrimSpace(acc.ProjectID)
-	if projectID == "" && acc.Email != "" {
-		projectID = resolveStoredProjectForEmail(acc.Email)
-	}
-	if projectID == "" {
-		projectID = resolveStoredProjectForEmail("default")
-	}
-	if projectID == "" {
-		projectID = "favorable-synapse-ttvcb"
-	}
-
-	reqBody, _ := json.Marshal(map[string]string{
-		"project": projectID,
-	})
-
-	targetURL := "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"
-	req, err := http.NewRequestWithContext(context.Background(), "POST", targetURL, bytes.NewBuffer(reqBody))
-	if err != nil {
-		return nil, fmt.Errorf("创建请求失败: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(ua) == "" {
-		ua = account.FormatAntigravityUserAgent(account.DefaultAntigravityCliVersion)
-	}
-	req.Header.Set("User-Agent", ua)
-
-	var client *http.Client
-	if geminiInternalTransport != nil {
-		client = &http.Client{Timeout: 30 * time.Second, Transport: geminiInternalTransport}
-	} else {
-		accKey := acc.ID
-		if strings.TrimSpace(accKey) == "" {
-			accKey = acc.Email
-		}
-		client = netutil.GetAccountClient(accKey, 30*time.Second)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("网络连接失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
-	}
-
-	var parsed struct {
-		Models map[string]struct {
-			DisplayName string `json:"displayName"`
-			Disabled    bool   `json:"disabled"`
-		} `json:"models"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return nil, fmt.Errorf("解析上游响应 JSON 失败: %w", err)
-	}
-
-	var list []string
-	for k, v := range parsed.Models {
-		if v.Disabled || strings.HasSuffix(strings.ToLower(k), "-disabled") {
-			continue
-		}
-		list = append(list, k)
-	}
-	sort.Strings(list)
-	return list, nil
+	_, list, err := fetchAntigravityAvailableModels(acc, acc.GetAccessToken(), ua, resolveStoredProjectForEmail, false)
+	return list, err
 }
 
 // FetchOtherGroupModels provides headless support for fetching Other pool group models
@@ -562,6 +490,3 @@ func FetchWorkBuddyAvailableModelsDetailed(accountMgr *account.Manager) (*WorkBu
 	res.AllModels = merged
 	return res, nil
 }
-
-
-

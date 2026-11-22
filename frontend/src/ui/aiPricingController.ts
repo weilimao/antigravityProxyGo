@@ -20,7 +20,8 @@ import { ref } from 'vue';
 import { ipcRenderer, shell } from '../shared/ipc';
 import i18n from '../shared/i18n';
 import state from './dashboardState';
-import { computeAiPricingCandidates } from './aiPricingCandidates';
+import { computeAiPricingCandidatesWithRaw } from './aiPricingCandidates';
+import { buildAiPricingModelOptions } from '../components/settings/agent-config/modelSelectCore';
 
 export const aiPricingMode = ref<'model' | 'account'>('model');
 export const aiPricingSelectedModel = ref<string>('');
@@ -29,15 +30,10 @@ export const aiPricingModelOptions = ref<string[]>([]);
 export async function refreshAiPricingModelOptions(): Promise<void> {
     try {
         const mappings = await ipcRenderer.invoke('relay:get-model-mapping');
-        const fromRelay = Array.isArray(mappings)
-            ? mappings.filter((m: any) => m && m.clientModel).map((m: any) => String(m.clientModel))
-            : [];
-        const fromStats = Object.keys(state.statsData?.models || {});
-        const combined = Array.from(new Set([...fromRelay, ...fromStats, aiPricingSelectedModel.value].filter(Boolean)))
-            .sort((a, b) => a.localeCompare(b));
-        aiPricingModelOptions.value = combined;
-        if (!aiPricingSelectedModel.value && combined.length > 0) {
-            const preferred = combined.find((m) => /gemini.*flash|gpt-4o-mini|claude-3-5-haiku/i.test(m)) || combined[0];
+        const fromRelay = buildAiPricingModelOptions(Array.isArray(mappings) ? mappings : []);
+        aiPricingModelOptions.value = fromRelay;
+        if (fromRelay.length > 0 && !aiPricingSelectedModel.value) {
+            const preferred = fromRelay.find((m) => /gemini.*flash|gpt-4o-mini|claude.*haiku|deepseek-chat/i.test(m)) || fromRelay[0];
             aiPricingSelectedModel.value = preferred;
         }
     } catch (err) {
@@ -46,6 +42,7 @@ export async function refreshAiPricingModelOptions(): Promise<void> {
 }
 
 let candidatesCache: string[] = [];
+let rawNamesCache: Record<string, string> = {};
 let progressBound = false; // 防止 initAiPricingEvents 多次注册重复 pricing:ai-progress 监听
 
 function dict() {
@@ -211,6 +208,10 @@ function renderRowTags(r: any): string {
     } else if (r.grounded) {
         tags.push(`<span class="inline-block px-1.5 py-0.5 text-[10px] font-bold rounded bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700/50" title="${escapeHtml(d.aiPricingTagGrounded)}">${escapeHtml(d.aiPricingTagGrounded)}</span>`);
     }
+    if (r.canonicalModel) {
+        const canon = escapeHtml(String(r.canonicalModel));
+        tags.push(`<span class="inline-block px-1.5 py-0.5 text-[10px] font-medium rounded bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700/40 font-mono" title="${canon}">→ ${canon}</span>`);
+    }
     if (!tags.length) return '';
     return `<div class="flex flex-wrap gap-1 mt-0.5">${tags.join('')}</div>`;
 }
@@ -313,12 +314,14 @@ export function showAiPricingModal() {
     const container = document.getElementById('aiPricingModalContainer');
     if (!modal || !container) return;
     // 每次打开重算候选(模型统计可能在两次打开间变化)。
-    candidatesCache = computeAiPricingCandidates(
+    const computedCands = computeAiPricingCandidatesWithRaw(
         state.statsData && state.statsData.models,
         state.pricingConfig
     );
+    candidatesCache = computedCands.candidates;
+    rawNamesCache = computedCands.rawNames;
     fillAccountSelect();
-    refreshAiPricingModelOptions();
+    void refreshAiPricingModelOptions();
     syncGenButtonState();
     showSection('pre');
     modal.classList.remove('opacity-0', 'pointer-events-none');
@@ -377,6 +380,7 @@ export function initAiPricingEvents() {
                     mode: 'model',
                     model: model,
                     candidates: candidatesCache,
+                    rawNames: rawNamesCache,
                 };
             } else {
                 const sel = document.getElementById('aiPricingAccountSelect') as HTMLSelectElement | null;
@@ -396,6 +400,7 @@ export function initAiPricingEvents() {
                     accountId: accId,
                     model: model,
                     candidates: candidatesCache,
+                    rawNames: rawNamesCache,
                 };
             }
 

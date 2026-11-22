@@ -82,6 +82,16 @@ func (a *App) handlePricingInvokeIPC(channel string, args []interface{}) (string
 					return marshalResponse(map[string]interface{}{"error": "候选模型列表为空"})
 				}
 
+				var rawNameMap map[string]string
+				if rawMap, ok := optMap["rawNames"].(map[string]interface{}); ok && len(rawMap) > 0 {
+					rawNameMap = make(map[string]string, len(rawMap))
+					for k, v := range rawMap {
+						if s, ok := v.(string); ok && s != "" {
+							rawNameMap[k] = s
+						}
+					}
+				}
+
 				if mode == "model" {
 					modelName, _ := optMap["model"].(string)
 					if modelName == "" {
@@ -96,7 +106,10 @@ func (a *App) handlePricingInvokeIPC(channel string, args []interface{}) (string
 						endpointPath = a.relayCompatAPIMgr.ResolveBenchmarkEntryPath(modelName)
 					}
 					endpointURL := fmt.Sprintf("http://127.0.0.1:%s%s", port, endpointPath)
-					rates, err := pricing.GenerateByModel(a.ctx, localRelayClient, endpointURL, modelName, models, progressFn)
+					rates, err := pricing.GenerateByModelWithOptions(a.ctx, localRelayClient, endpointURL, modelName, models, pricing.GenerateByModelOptions{
+						Catalog:    pricing.DefaultPricingCatalog,
+						RawNameMap: rawNameMap,
+					}, progressFn)
 					if err != nil {
 						return marshalResponse(map[string]interface{}{"error": err.Error()})
 					}
@@ -112,7 +125,7 @@ func (a *App) handlePricingInvokeIPC(channel string, args []interface{}) (string
 					return marshalResponse(map[string]interface{}{"error": "AI 定价生成器未就绪"})
 				}
 				accountModel, _ := optMap["model"].(string)
-				rates, err := a.aiPricingGen.GenerateWithModel(models, accId, accountModel, progressFn)
+				rates, err := a.aiPricingGen.GenerateWithOptions(models, accId, accountModel, rawNameMap, progressFn)
 				if err != nil {
 					return marshalResponse(map[string]interface{}{"error": err.Error()})
 				}

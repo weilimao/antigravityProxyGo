@@ -84,6 +84,11 @@ func (sc *serveContext) runRetryLoop(w http.ResponseWriter, r *http.Request) {
 			if lastUsedAccount != nil {
 				sc.h.accountMgr.ResetAccountError(lastUsedAccount.ID)
 			}
+			// 主对话推理完成后刷新会话活跃时间，使紧随其后触发的伴生审查/监控请求
+			// （agent_monitoring / checkpoint）精准收敛到刚完成步骤的会话账号。
+			if sc.h.sessionRouter != nil {
+				sc.h.sessionRouter.TouchSession(sc.sessionKey)
+			}
 			sc.logRequestToTracker(status, "")
 
 			if !isStreamed {

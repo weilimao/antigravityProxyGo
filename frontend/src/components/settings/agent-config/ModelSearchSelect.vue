@@ -112,7 +112,11 @@
         </div>
 
         <!-- 选项列表 -->
-        <div class="overflow-y-auto overflow-x-hidden flex-1 py-1 divide-y divide-transparent">
+        <div
+          ref="listRef"
+          @scroll="onListScroll"
+          class="overflow-y-auto overflow-x-hidden flex-1 py-1 divide-y divide-transparent"
+        >
           <!-- 未设置选项 (单选模式) -->
           <div
             v-if="!multiple"
@@ -130,7 +134,7 @@
             <span v-if="!modelValue" class="material-symbols-outlined text-[16px] text-primary">check</span>
           </div>
 
-          <!-- 匹配的模型项列表(仅渲染前 MAX_RENDER_OPTIONS 条,超大号池全量平铺会卡) -->
+          <!-- 匹配模型项列表(分批增量渲染,滚动到底部自动加载或点击展开全部,兼顾性能与完整可见性) -->
           <div
             v-for="(item, idx) in visibleOptions"
             :key="item"
@@ -155,12 +159,17 @@
             <span v-if="!multiple && item === modelValue" class="material-symbols-outlined text-[16px] text-primary shrink-0">check</span>
           </div>
 
-          <!-- 截断提示:过滤结果超出渲染上限时引导输入关键词缩小范围 -->
+          <!-- 分批加载提示:超出当前批次上限时支持滚动自动加载或一键显示全部 -->
           <div
             v-if="hasMoreOptions"
-            class="px-3 py-1.5 text-[11px] text-slate-400 dark:text-slate-500 italic border-t border-outline-variant/20"
+            class="px-3 py-1.5 text-[11px] text-slate-400 dark:text-slate-500 border-t border-outline-variant/20 flex items-center justify-between gap-2"
           >
-            仅渲染前 {{ visibleOptions.length }} 项(共 {{ filteredOptions.length }} 个匹配)，输入关键词可缩小范围
+            <span class="italic">已显示 {{ visibleOptions.length }} / {{ filteredOptions.length }} 项（向下滚动自动加载）</span>
+            <button
+              type="button"
+              class="text-primary hover:underline font-medium shrink-0 cursor-pointer"
+              @click.stop="showAllOptions"
+            >显示全部</button>
           </div>
 
           <!-- 自定义输入选项（当搜索词不在选项列表中时） -->
@@ -193,6 +202,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computeNextRenderLimit, DEFAULT_RENDER_BATCH } from './modelSelectCore';
 
 const props = withDefaults(
   defineProps<{
@@ -237,6 +247,7 @@ const emit = defineEmits<{
 
 const containerRef = ref<HTMLElement | null>(null);
 const dropdownRef = ref<HTMLElement | null>(null);
+const listRef = ref<HTMLElement | null>(null);
 const inputRef = ref<HTMLInputElement | null>(null);
 const isOpen = ref(false);
 const searchQuery = ref('');
@@ -317,10 +328,23 @@ const filteredOptions = computed(() => {
   return list.filter(item => item.toLowerCase().includes(q));
 });
 
-// 实际渲染的选项上限:几百个模型的全量平铺(每项含正则高亮)会让下拉打开/输入明显卡顿。
-const MAX_RENDER_OPTIONS = 100;
-const visibleOptions = computed(() => filteredOptions.value.slice(0, MAX_RENDER_OPTIONS));
+// 分批增量渲染:初始渲染 100 项防止超大规模号池初开卡顿,向下滚动自动追加或一键显示全部。
+const renderLimit = ref(DEFAULT_RENDER_BATCH);
+const visibleOptions = computed(() => filteredOptions.value.slice(0, renderLimit.value));
 const hasMoreOptions = computed(() => filteredOptions.value.length > visibleOptions.value.length);
+
+function onListScroll(e: Event) {
+  if (!hasMoreOptions.value) return;
+  const el = e.target as HTMLElement | null;
+  if (!el) return;
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 48) {
+    renderLimit.value = computeNextRenderLimit(renderLimit.value, filteredOptions.value.length);
+  }
+}
+
+function showAllOptions() {
+  renderLimit.value = filteredOptions.value.length;
+}
 
 // 是否展示“使用自定义模型”
 const isCustomOptionAvailable = computed(() => {
@@ -407,6 +431,7 @@ function openDropdown() {
   isOpen.value = true;
   searchQuery.value = '';
   highlightedIndex.value = -1;
+  renderLimit.value = DEFAULT_RENDER_BATCH;
   updatePosition();
   // 打开时按需通知父级刷新模型列表（如中继映射可能已在其他面板更新）
   if (props.refreshOnOpen) {
@@ -423,6 +448,7 @@ function closeDropdown() {
   isOpen.value = false;
   searchQuery.value = '';
   highlightedIndex.value = -1;
+  renderLimit.value = DEFAULT_RENDER_BATCH;
 }
 
 function onFocus() {
@@ -523,11 +549,18 @@ function handleClickOutside(event: MouseEvent) {
   }
 }
 
-function handleScrollOrResize() {
-  if (isOpen.value) {
-    updatePosition();
+function handleScrollOrResize(event?: Event) {
+  if (!isOpen.value) return;
+  if (event && event.target instanceof Node && dropdownRef.value?.contains(event.target)) {
+    return;
   }
+  updatePosition();
 }
+
+// 搜索词变动时重置分批渲染窗口至第一批，避免新结果少却仍保留大渲染上限
+watch(searchQuery, () => {
+  renderLimit.value = DEFAULT_RENDER_BATCH;
+});
 
 // 监听 options 变化自适应刷新位置
 watch(() => props.options, () => {

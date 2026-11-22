@@ -30,15 +30,19 @@ type QuotaService struct {
 	sync.RWMutex
 	dataDir               string
 	projectMap            map[string]string // email -> projectId
+	loadCache             map[string]cachedLoadCodeAssist
 	antigravityUserAgent  func() string
 	antigravityCliVersion func() string
 	// requestTemplate 读取抓包里同一接口的最新请求头和请求体。没有记录时为 nil。
 	requestTemplate func(pathNeedle string) (headers map[string]string, body []byte, ok bool)
+	// upstreamBaseOverride 仅用于单元测试注入本地 httptest 服务地址。
+	upstreamBaseOverride string
 }
 
 func NewQuotaService() *QuotaService {
 	return &QuotaService{
 		projectMap: make(map[string]string),
+		loadCache:  make(map[string]cachedLoadCodeAssist),
 	}
 }
 
@@ -406,7 +410,8 @@ func (q *QuotaService) loadCodeAssist(accessToken, accountKey string, isAntigrav
 		host = "daily-cloudcode-pa.googleapis.com"
 	}
 
-	status, resBytes, err := postJson("https://"+host+"/v1internal:loadCodeAssist", body, headers)
+	baseURL := q.upstreamBaseURL(host)
+	status, resBytes, err := postJson(baseURL+"/v1internal:loadCodeAssist", body, headers)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -509,7 +514,7 @@ func (q *QuotaService) loadCodeAssist(accessToken, accountKey string, isAntigrav
 			}
 
 			for attempt := 1; attempt <= 3; attempt++ {
-				statusOb, obBytes, errOb := postJson("https://"+host+"/v1internal:onboardUser", onboardReq, headers)
+				statusOb, obBytes, errOb := postJson(baseURL+"/v1internal:onboardUser", onboardReq, headers)
 				if errOb == nil && statusOb == 200 {
 					var obResp struct {
 						Done     bool `json:"done"`
@@ -588,9 +593,10 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 		host = "daily-cloudcode-pa.googleapis.com"
 	}
 
-	endpointUrl := "https://" + host + "/v1internal:retrieveUserQuota"
+	baseURL := q.upstreamBaseURL(host)
+	endpointUrl := baseURL + "/v1internal:retrieveUserQuota"
 	if isAntigravity {
-		endpointUrl = "https://" + host + "/v1internal:retrieveUserQuotaSummary"
+		endpointUrl = baseURL + "/v1internal:retrieveUserQuotaSummary"
 	}
 
 	quotaBody := map[string]interface{}{}
@@ -631,7 +637,7 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 
 	if errJson.Error != nil && project != "" {
 		// Try fallback retrieveUserQuota
-		status, resBytes, err = postJson("https://"+host+"/v1internal:retrieveUserQuota", map[string]interface{}{"project": project}, headers)
+		status, resBytes, err = postJson(baseURL+"/v1internal:retrieveUserQuota", map[string]interface{}{"project": project}, headers)
 		_ = json.Unmarshal(resBytes, &errJson)
 		if errJson.Error != nil && validationURL == "" {
 			validationURL = ExtractValidationURL(resBytes)
@@ -690,7 +696,7 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 
 			// 当前上游 Summary 仅返回 Claude and GPT models，缺少 Gemini Models。
 			// 补充请求 retrieveUserQuota 接口，提取 Gemini 系列模型的真实实时配额与 5 小时滚动重置时间
-			detailEndpoint := "https://" + host + "/v1internal:retrieveUserQuota"
+			detailEndpoint := baseURL + "/v1internal:retrieveUserQuota"
 			statusDetail, detailBytes, errDetail := postJson(detailEndpoint, quotaBody, headers)
 			if errDetail == nil && statusDetail == 200 {
 				merged := MergeQuotaBuckets(summaryBuckets, detailBytes)
@@ -703,7 +709,7 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 		}
 
 		// 若 Summary 解析为空，尝试通过 retrieveUserQuota 提取所有模型配额
-		detailEndpoint := "https://" + host + "/v1internal:retrieveUserQuota"
+		detailEndpoint := baseURL + "/v1internal:retrieveUserQuota"
 		statusDetail, detailBytes, errDetail := postJson(detailEndpoint, quotaBody, headers)
 		if errDetail == nil && statusDetail == 200 {
 			merged := MergeQuotaBuckets(nil, detailBytes)
@@ -910,59 +916,39 @@ func (q *QuotaService) FetchQuota(acc *account.Account, refreshCallback func(*ac
 	token := acc.AccessToken
 	isAntigravity := acc.Provider == "antigravity"
 
-	// Step 1: loadCodeAssist
-	var project, tier string
-	var credits *float64
-	var err error
-
-	project, tier, credits, err = q.loadCodeAssist(token, acc.ID, isAntigravity)
-	if err != nil && acc.RefreshToken != "" && refreshCallback != nil {
-		var vErr *account.AccountValidationError
-		if !errors.As(err, &vErr) {
-			fmt.Printf("[QuotaService] loadCodeAssist failed for %s, trying token refresh...\n", acc.Email)
-			newToken, refreshErr := refreshCallback(acc)
-			if refreshErr == nil {
-				token = newToken
-				if updateTokenCallback != nil {
-					updateTokenCallback(acc.ID, newToken)
-				}
-				project, tier, credits, err = q.loadCodeAssist(token, acc.ID, isAntigravity)
-			} else {
-				return nil, fmt.Errorf("Token refresh failed: %v", refreshErr)
-			}
-		}
-	}
-
+	// Step 1: 解析（并按会话 TTL 缓存）loadCodeAssist 项目与等级信息
+	project, tier, credits, token, fromCache, err := q.resolveAntigravityLoadInfo(
+		acc,
+		token,
+		isAntigravity,
+		refreshCallback,
+		updateTokenCallback,
+	)
 	if err != nil {
-		var vErr *account.AccountValidationError
-		if errors.As(err, &vErr) {
-			return nil, &account.AccountValidationError{
-				Message:       fmt.Sprintf("GCP loadCodeAssist failed: %v", vErr.Message),
-				ValidationURL: vErr.ValidationURL,
-			}
-		}
-		return nil, fmt.Errorf("GCP loadCodeAssist failed: %v", err)
-	}
-
-	// Persist personal custom project ID if returned from loadCodeAssist
-	if project != "" && project != "expanded-palisade-stpfc" && !strings.HasPrefix(project, "expanded-palisade-") {
-		q.SetCapturedProject(acc.Email, project)
-	}
-
-	// If the project returned is empty or the default project ID, try to override it with
-	// a configured or stored custom project ID to query the correct quota bucket.
-	if project == "" || project == "expanded-palisade-stpfc" || strings.HasPrefix(project, "expanded-palisade-") {
-		customProj := acc.ProjectID
-		if customProj == "" {
-			customProj = q.GetStoredProject(acc.Email)
-		}
-		if customProj != "" && customProj != "expanded-palisade-stpfc" && !strings.HasPrefix(customProj, "expanded-palisade-") {
-			project = customProj
-		}
+		return nil, err
 	}
 
 	// Step 2: retrieveUserQuota
 	buckets, err := q.retrieveUserQuota(token, project, acc.ID, isAntigravity)
+	if err != nil && fromCache {
+		var vErr *account.AccountValidationError
+		if !errors.As(err, &vErr) {
+			// 缓存命中的项目或 token 可能已过期/变更：失效缓存后重新走一次完整 loadCodeAssist（含 401 刷新）
+			q.InvalidateLoadCache(acc)
+			var loadErr error
+			project, tier, credits, token, _, loadErr = q.resolveAntigravityLoadInfo(
+				acc,
+				token,
+				isAntigravity,
+				refreshCallback,
+				updateTokenCallback,
+			)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			buckets, err = q.retrieveUserQuota(token, project, acc.ID, isAntigravity)
+		}
+	}
 	if err != nil {
 		var vErr *account.AccountValidationError
 		if errors.As(err, &vErr) {

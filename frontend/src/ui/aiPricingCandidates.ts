@@ -32,8 +32,19 @@ export function computeAiPricingCandidates(
     statsModels: Record<string, StatsModelEntry> | null | undefined,
     existingPricing: Record<string, any> | null | undefined
 ): string[] {
+    return computeAiPricingCandidatesWithRaw(statsModels, existingPricing).candidates;
+}
+
+/**
+ * computeAiPricingCandidatesWithRaw 在返回候选基名清单的同时保留「基名 -> 原始全名」映射,
+ * 供后端目录检索与 AI 查询识别厂商上下文(如 z-ai/glm-5.2),落盘键仍保持无前缀基名。
+ */
+export function computeAiPricingCandidatesWithRaw(
+    statsModels: Record<string, StatsModelEntry> | null | undefined,
+    existingPricing: Record<string, any> | null | undefined
+): { candidates: string[]; rawNames: Record<string, string> } {
     if (!statsModels || typeof statsModels !== 'object') {
-        return [];
+        return { candidates: [], rawNames: {} };
     }
 
     // 已登记键集合(小写比对)。pricingConfig 的键已由后端 strings.ToLower 归一,
@@ -47,6 +58,7 @@ export function computeAiPricingCandidates(
     }
 
     const out = new Set<string>();
+    const rawNames: Record<string, string> = {};
     for (const key of Object.keys(statsModels)) {
         if (!key) continue;
         let base = key;
@@ -59,9 +71,13 @@ export function computeAiPricingCandidates(
         if (base === 'unknown') continue;
         if (existing.has(base)) continue;
         out.add(base);
+        const trimmedKey = key.trim();
+        if (!rawNames[base] || (trimmedKey.includes('/') && !rawNames[base].includes('/'))) {
+            rawNames[base] = trimmedKey;
+        }
     }
 
-    const arr = Array.from(out);
-    arr.sort();
-    return arr;
+    const candidates = Array.from(out);
+    candidates.sort();
+    return { candidates, rawNames };
 }

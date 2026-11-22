@@ -19,9 +19,17 @@ import (
 
 // modelChatRequest 是 /v1/chat/completions 的 OpenAI 兼容请求体。
 type modelChatRequest struct {
-	Model    string             `json:"model"`
-	Messages []modelChatMessage `json:"messages"`
-	Stream   bool               `json:"stream"`
+	Model       string             `json:"model"`
+	Messages    []modelChatMessage `json:"messages"`
+	Stream      bool               `json:"stream"`
+	Temperature *float64           `json:"temperature,omitempty"`
+}
+
+// GenerateByModelOptions 控制模型模式生成的可选参数(公开目录查价、原始全名上下文、批次上限)。
+type GenerateByModelOptions struct {
+	Catalog    *PricingCatalog
+	RawNameMap map[string]string
+	BatchSize  int
 }
 
 // modelChatMessage 是聊天消息体。
@@ -44,20 +52,26 @@ type modelChatResponse struct {
 }
 
 // GenerateByModel 调用指定的通用模型(经本地中继 /v1/chat/completions)为一批模型生成单价建议。
-//
-// 入参:
-//   - ctx:         上下文,控制超时与取消
-//   - client:      HTTP 客户端,若为 nil 则使用默认 180s 超时客户端
-//   - endpointURL: 中继 /v1/chat/completions 完整端点(如 http://127.0.0.1:18444/v1/chat/completions)
-//   - model:       生成用的模型名称(如 gemini-2.5-flash, deepseek-chat, gpt-4o 等)
-//   - models:      待生成建议单价的目标模型基名列表
-//   - progressFn:  进度阶段回调,在调用与解析边界触发
+// 保留原始签名供历史调用方与纯 LLM 单测使用。
 func GenerateByModel(
 	ctx context.Context,
 	client *http.Client,
 	endpointURL string,
 	model string,
 	models []string,
+	progressFn func(stage, status string),
+) (map[string]AIPriceResult, error) {
+	return GenerateByModelWithOptions(ctx, client, endpointURL, model, models, GenerateByModelOptions{}, progressFn)
+}
+
+// GenerateByModelWithOptions 先核对公开价格目录(若注入),再将未命中模型按小批次交由指定模型生成定价。
+func GenerateByModelWithOptions(
+	ctx context.Context,
+	client *http.Client,
+	endpointURL string,
+	model string,
+	models []string,
+	opts GenerateByModelOptions,
 	progressFn func(stage, status string),
 ) (map[string]AIPriceResult, error) {
 	result := make(map[string]AIPriceResult, len(models))
@@ -89,32 +103,110 @@ func GenerateByModel(
 	}
 
 	if progressFn != nil {
-		progressFn("calling-model", fmt.Sprintf("正在调用模型 %s 生成定价...", trimmedModel))
+		progressFn("calling-model", fmt.Sprintf("正在核对公开价格并调用模型 %s...", trimmedModel))
 	}
 
-	prompt := BuildPricingPrompt(models)
+	catalogHits, remaining := resolveCandidatesFromCatalog(ctx, opts.Catalog, models, opts.RawNameMap)
+	for k, v := range catalogHits {
+		result[k] = v
+	}
+	if len(remaining) == 0 {
+		if progressFn != nil {
+			progressFn("parse-result", "公开价格目录已完整匹配...")
+			progressFn("done", "生成完成")
+		}
+		return result, nil
+	}
+
+	// Stage 2: 仅当注入了公开目录时,先由所选模型把非标前缀/后缀/别名识别为真实标准型号,再二次查目录。
+	if opts.Catalog != nil && len(remaining) > 0 {
+		if progressFn != nil {
+			progressFn("calling-model", fmt.Sprintf("正在使用模型 %s 识别别名型号并二次核对公开价格...", trimmedModel))
+		}
+		aliasHits, stillRemaining := resolveRemainingViaAIAlias(ctx, opts.Catalog, remaining, opts.RawNameMap, func(prompt string) (string, error) {
+			return callChatPromptOnce(ctx, client, trimmedEndpoint, trimmedModel, prompt)
+		})
+		for k, v := range aliasHits {
+			result[k] = v
+		}
+		remaining = stillRemaining
+		if len(remaining) == 0 {
+			if progressFn != nil {
+				progressFn("parse-result", "公开价格目录已完整匹配...")
+				progressFn("done", "生成完成")
+			}
+			return result, nil
+		}
+	}
+
+	batchSize := opts.BatchSize
+	if batchSize <= 0 {
+		batchSize = aiPricingBatchSize
+	}
+	batches := splitStringBatches(remaining, batchSize)
+
+	for idx, batch := range batches {
+		if progressFn != nil && len(batches) > 1 {
+			progressFn("calling-model", fmt.Sprintf("正在调用模型 %s 生成定价 (%d/%d 批)...", trimmedModel, idx+1, len(batches)))
+		}
+		content, err := callChatModelOnce(ctx, client, trimmedEndpoint, trimmedModel, batch, opts.RawNameMap)
+		if err != nil {
+			if progressFn != nil {
+				progressFn("error", err.Error())
+			}
+			return result, err
+		}
+		extracted := extractPricingJSON(content)
+		batchRes := buildResultMapWithRaw(batch, extracted, nil, false, opts.RawNameMap)
+		for k, v := range batchRes {
+			result[k] = v
+		}
+	}
+
+	if progressFn != nil {
+		progressFn("parse-result", "正在解析定价结果...")
+		progressFn("done", "生成完成")
+	}
+	return result, nil
+}
+
+func callChatModelOnce(
+	ctx context.Context,
+	client *http.Client,
+	endpointURL string,
+	model string,
+	batch []string,
+	rawNameMap map[string]string,
+) (string, error) {
+	prompt := BuildPricingPromptForChat(batch, rawNameMap)
+	return callChatPromptOnce(ctx, client, endpointURL, model, prompt)
+}
+
+func callChatPromptOnce(
+	ctx context.Context,
+	client *http.Client,
+	endpointURL string,
+	model string,
+	prompt string,
+) (string, error) {
+	temp := 0.1
 	reqBody := modelChatRequest{
-		Model: trimmedModel,
+		Model: model,
 		Messages: []modelChatMessage{
 			{Role: "user", Content: prompt},
 		},
-		Stream: false,
+		Stream:      false,
+		Temperature: &temp,
 	}
 
 	jsonBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		if progressFn != nil {
-			progressFn("error", "序列化请求失败: "+err.Error())
-		}
-		return result, fmt.Errorf("序列化请求失败: %w", err)
+		return "", fmt.Errorf("序列化请求失败: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, trimmedEndpoint, bytes.NewBuffer(jsonBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewBuffer(jsonBytes))
 	if err != nil {
-		if progressFn != nil {
-			progressFn("error", "创建请求失败: "+err.Error())
-		}
-		return result, fmt.Errorf("创建请求失败: %w", err)
+		return "", fmt.Errorf("创建请求失败: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -124,68 +216,33 @@ func GenerateByModel(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		if progressFn != nil {
-			progressFn("error", "请求模型失败: "+err.Error())
-		}
-		return result, fmt.Errorf("调用模型生成失败: %w", err)
+		return "", fmt.Errorf("调用模型生成失败: %w", err)
 	}
 	defer resp.Body.Close()
 
 	bodyBytes, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
-		if progressFn != nil {
-			progressFn("error", "读取响应失败: "+readErr.Error())
-		}
-		return result, fmt.Errorf("读取模型响应失败: %w", readErr)
+		return "", fmt.Errorf("读取模型响应失败: %w", readErr)
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		var probe modelChatResponse
 		if json.Unmarshal(bodyBytes, &probe) == nil && probe.Error != nil && probe.Error.Message != "" {
-			errStr := fmt.Sprintf("模型生成失败 (HTTP %d): %s", resp.StatusCode, probe.Error.Message)
-			if progressFn != nil {
-				progressFn("error", errStr)
-			}
-			return result, errors.New(errStr)
+			return "", fmt.Errorf("模型生成失败 (HTTP %d): %s", resp.StatusCode, probe.Error.Message)
 		}
 		snippet := string(bodyBytes)
 		if len(snippet) > 300 {
 			snippet = snippet[:300]
 		}
-		errStr := fmt.Sprintf("模型生成失败 (HTTP %d): %s", resp.StatusCode, snippet)
-		if progressFn != nil {
-			progressFn("error", errStr)
-		}
-		return result, errors.New(errStr)
+		return "", fmt.Errorf("模型生成失败 (HTTP %d): %s", resp.StatusCode, snippet)
 	}
 
 	var chatResp modelChatResponse
 	if err := json.Unmarshal(bodyBytes, &chatResp); err != nil {
-		if progressFn != nil {
-			progressFn("error", "解析模型响应 JSON 失败")
-		}
-		return result, fmt.Errorf("解析模型响应失败: %w", err)
+		return "", fmt.Errorf("解析模型响应失败: %w", err)
 	}
-
 	if len(chatResp.Choices) == 0 || strings.TrimSpace(chatResp.Choices[0].Message.Content) == "" {
-		if progressFn != nil {
-			progressFn("error", "模型未返回任何有效内容")
-		}
-		return result, errors.New("模型未返回任何有效内容")
+		return "", errors.New("模型未返回任何有效内容")
 	}
-
-	if progressFn != nil {
-		progressFn("parse-result", "正在解析定价结果...")
-	}
-
-	content := chatResp.Choices[0].Message.Content
-	extracted := extractPricingJSON(content)
-	// 模型模式无 grounding 来源, 传空切片与 grounded=false; 内部若模型返回 source_url 会自动并入 Sources
-	result = buildResultMap(models, extracted, nil, false)
-
-	if progressFn != nil {
-		progressFn("done", "生成完成")
-	}
-
-	return result, nil
+	return chatResp.Choices[0].Message.Content, nil
 }

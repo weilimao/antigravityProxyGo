@@ -139,6 +139,9 @@ func firstCandidateText(data map[string]interface{}) string {
 		if !ok {
 			continue
 		}
+		if thought, _ := partMap["thought"].(bool); thought {
+			continue
+		}
 		if text, ok := partMap["text"].(string); ok {
 			b.WriteString(text)
 		}
@@ -220,22 +223,31 @@ type aiPriceParsed struct {
 	SourceURL string
 }
 
-// extractPricingJSON 从 AI 返回的纯文本里取第一个 '[' 到最后一个 ']' 的子串,
-// json.Unmarshal 到 []aiPriceEntry,再以 "name 低小写" → aiPriceParsed 的 map 返回。
-// 兼容裸数组、```json 代码块包裹、带前导解释文本三种形态。
+// extractPricingJSON 从 AI 返回的纯文本里稳健提取 JSON 定价数组,
+// 优先识别 ```json 代码块,其次使用括号深度平衡扫描提取有效 JSON 数组(避免正文里的 [1]/[来源] 干扰),
+// 再以 "name 低小写" → aiPriceParsed 的 map 返回。
 // 解析失败或提取不到数组时返回空 map(Generate 会给每个输入模型补零)。
 func extractPricingJSON(text string) map[string]aiPriceParsed {
 	result := map[string]aiPriceParsed{}
-	start := strings.Index(text, "[")
-	end := strings.LastIndex(text, "]")
-	if start < 0 || end < 0 || end <= start {
-		return result
-	}
-	jsonStr := text[start : end+1]
 	var entries []aiPriceEntry
-	if err := json.Unmarshal([]byte(jsonStr), &entries); err != nil {
-		return result
+
+	// 1. 优先尝试提取 ```json ... ``` 或 ``` ... ``` 代码块内的数组
+	if fenced := extractFencedBlocks(text); len(fenced) > 0 {
+		for _, block := range fenced {
+			if parsed, ok := tryParsePricingArrays(block); ok {
+				entries = parsed
+				break
+			}
+		}
 	}
+
+	// 2. 回退到全文括号深度平衡扫描
+	if len(entries) == 0 {
+		if parsed, ok := tryParsePricingArrays(text); ok {
+			entries = parsed
+		}
+	}
+
 	for _, e := range entries {
 		if strings.TrimSpace(e.Name) == "" {
 			continue
@@ -251,4 +263,93 @@ func extractPricingJSON(text string) map[string]aiPriceParsed {
 		}
 	}
 	return result
+}
+
+func extractFencedBlocks(text string) []string {
+	var blocks []string
+	rest := text
+	for {
+		idx := strings.Index(rest, "```")
+		if idx < 0 {
+			break
+		}
+		after := rest[idx+3:]
+		if nl := strings.IndexByte(after, '\n'); nl >= 0 {
+			after = after[nl+1:]
+		}
+		end := strings.Index(after, "```")
+		if end < 0 {
+			blocks = append(blocks, after)
+			break
+		}
+		blocks = append(blocks, after[:end])
+		rest = after[end+3:]
+	}
+	return blocks
+}
+
+// tryParsePricingArrays 扫描文本中所有引号感知的平衡 [...] 数组片段并尝试反序列化,
+// 优先采用成功解析出有效元素的数组。
+func tryParsePricingArrays(text string) ([]aiPriceEntry, bool) {
+	candidates := scanBalancedJSONArrays(text)
+	for _, cand := range candidates {
+		var entries []aiPriceEntry
+		if err := json.Unmarshal([]byte(cand), &entries); err == nil {
+			hasNamed := false
+			for _, e := range entries {
+				if strings.TrimSpace(e.Name) != "" {
+					hasNamed = true
+					break
+				}
+			}
+			if hasNamed {
+				return entries, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func scanBalancedJSONArrays(text string) []string {
+	var out []string
+	depth := 0
+	start := -1
+	inStr := false
+	escaped := false
+
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '[':
+			if depth == 0 {
+				start = i
+			}
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+				if depth == 0 && start >= 0 {
+					out = append(out, text[start:i+1])
+					start = -1
+				}
+			}
+		}
+	}
+	return out
 }

@@ -272,6 +272,7 @@ func (a *App) startup(ctx context.Context) {
 	// 6. Initialize AI 计费生成器(AI 一键生成计费配置后端)。与 packetCap 同款
 	// getAccountTokens/refreshAccount 闭包注入(架构与 NewPacketCapturer 逐字对齐),
 	// 直连 daily-cloudcode-pa 经 gemini-2.5-flash-lite 给候选模型生成单价。
+	pricing.DefaultPricingCatalog.SetLogFn(a.AddLog)
 	a.aiPricingGen = pricing.NewAIPriceGenerator(
 		func(id string) (string, string, string, error) {
 			acc := a.accountMgr.GetAccountByID(id)

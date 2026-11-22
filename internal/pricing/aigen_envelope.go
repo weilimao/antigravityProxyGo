@@ -33,9 +33,9 @@ func buildAIRequestEnvelope(projectID, prompt, model string, wantTools bool) map
 		},
 		"generationConfig": map[string]interface{}{
 			"maxOutputTokens": AIMaxOutputTokens,
+			"temperature":     0.1,
 			"thinkingConfig": map[string]interface{}{
 				"includeThoughts": false,
-				"thinkingBudget":  0,
 			},
 		},
 	}

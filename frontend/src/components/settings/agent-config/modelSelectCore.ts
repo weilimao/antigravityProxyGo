@@ -6,6 +6,46 @@ export interface MappingLike {
     targetModel?: string;
     expose?: boolean;
     targetProvider?: string;
+    variantEfforts?: string[];
+}
+
+export const DEFAULT_RENDER_BATCH = 100;
+
+/**
+ * computeNextRenderLimit: 下拉滚动触底时的下一批渲染上限。
+ */
+export function computeNextRenderLimit(
+    currentLimit: number,
+    totalCount: number,
+    batchSize: number = DEFAULT_RENDER_BATCH,
+): number {
+    if (totalCount <= 0) return 0;
+    const base = currentLimit > 0 ? currentLimit : batchSize;
+    return Math.min(totalCount, base + batchSize);
+}
+
+/**
+ * buildAiPricingModelOptions: AI 一键生成「按模型生成」下拉选项组装。
+ * - 纯粹取自中继模型映射 (relay:get-model-mapping)，不混入模型统计内部名称；
+ * - 过滤掉 "auto" 竞速虚拟条目；
+ * - 展开 variantEfforts 为 `${clientModel}-${effort}`，与 /v1/models 暴露口径一致；
+ * - 去重并排序。
+ */
+export function buildAiPricingModelOptions(mappings: MappingLike[]): string[] {
+    const out: string[] = [];
+    for (const m of mappings || []) {
+        if (!m || !m.clientModel) continue;
+        const cm = String(m.clientModel).trim();
+        if (!cm || cm.toLowerCase() === 'auto') continue;
+        out.push(cm);
+        if (Array.isArray(m.variantEfforts)) {
+            for (const eff of m.variantEfforts) {
+                const e = String(eff || '').trim();
+                if (e) out.push(`${cm}-${e}`);
+            }
+        }
+    }
+    return uniqueSorted(out);
 }
 
 /**

@@ -1,5 +1,12 @@
 // modelSearchSelect.test.ts: 验证 ModelSearchSelect 核心算法与过滤逻辑
-import { buildSummaryCandidates, buildOcrCandidates } from '../modelSelectCore';
+import {
+  buildSummaryCandidates,
+  buildOcrCandidates,
+  buildAiPricingModelOptions,
+  computeNextRenderLimit,
+  DEFAULT_RENDER_BATCH,
+} from '../modelSelectCore';
+import { computeAiPricingCandidatesWithRaw } from '../../../../ui/aiPricingCandidates';
 
 function filterModelOptions(options: string[], query: string): string[] {
   const q = query.trim().toLowerCase();
@@ -103,6 +110,52 @@ async function runModelSearchSelectTests() {
     throw new Error(`测试 8 失败: 空映射下期望返回 0 个候选，实际返回: ${JSON.stringify(emptyOcrRes)}`);
   }
   console.log('✓ 测试 8 通过: buildOcrCandidates 空映射严格返回空数组。\n');
+
+  // 测试 9: 大量模型(>100)滚动增量分页计算，保证不再永久截断后续模型
+  console.log('测试 9: 验证 computeNextRenderLimit 对 250 个模型的分批递增...');
+  let limit = DEFAULT_RENDER_BATCH;
+  limit = computeNextRenderLimit(limit, 250);
+  if (limit !== 200) {
+    throw new Error(`测试 9 失败: 第一次滚动后期望 200，实际 ${limit}`);
+  }
+  limit = computeNextRenderLimit(limit, 250);
+  if (limit !== 250) {
+    throw new Error(`测试 9 失败: 第二次滚动后期望到达总量 250，实际 ${limit}`);
+  }
+  console.log('✓ 测试 9 通过: 滚动分批加载可完整展开超 100 项的全量模型。\n');
+
+  // 测试 10: buildAiPricingModelOptions 仅取模型映射并展开 variantEfforts、过滤 auto
+  console.log('测试 10: 验证 buildAiPricingModelOptions 纯净取数与变体展开...');
+  const aiOpts = buildAiPricingModelOptions([
+    { clientModel: 'auto', targetModel: 'auto', expose: true },
+    { clientModel: 'claude-opus-4-6', targetModel: 'claude-opus-4-6', variantEfforts: ['high', 'max'] },
+    { clientModel: 'nvidia/z-ai/glm-5.2', targetModel: 'z-ai/glm-5.2' },
+    { clientModel: 'claude-opus-4-6', targetModel: 'claude-opus-4-6' }, // 重复项应去重
+  ]);
+  if (aiOpts.includes('auto')) {
+    throw new Error(`测试 10 失败: 不应包含 auto 虚拟模型: ${JSON.stringify(aiOpts)}`);
+  }
+  if (!aiOpts.includes('claude-opus-4-6') || !aiOpts.includes('claude-opus-4-6-high') || !aiOpts.includes('claude-opus-4-6-max') || !aiOpts.includes('nvidia/z-ai/glm-5.2')) {
+    throw new Error(`测试 10 失败: 缺少映射主项或变体项: ${JSON.stringify(aiOpts)}`);
+  }
+  if (aiOpts.length !== 4) {
+    throw new Error(`测试 10 失败: 去重后期望 4 项，实际 ${aiOpts.length}: ${JSON.stringify(aiOpts)}`);
+  }
+  console.log('✓ 测试 10 通过: AI 计费下拉选项完整读取模型映射并展开变体。\n');
+
+  // 测试 11: computeAiPricingCandidatesWithRaw 在清洗基名同时保留原始厂商全名
+  console.log('测试 11: 验证 computeAiPricingCandidatesWithRaw 保留原始全名上下文...');
+  const candRes = computeAiPricingCandidatesWithRaw(
+    { 'z-ai/glm-5.2': { reqs: 10 }, 'unknown': { reqs: 1 }, 'gemini-2.5-flash': { reqs: 5 } },
+    { 'gemini-2.5-flash': { input: 0.3 } }
+  );
+  if (candRes.candidates.length !== 1 || candRes.candidates[0] !== 'glm-5.2') {
+    throw new Error(`测试 11 失败: 期望候选 ['glm-5.2']，实际 ${JSON.stringify(candRes.candidates)}`);
+  }
+  if (candRes.rawNames['glm-5.2'] !== 'z-ai/glm-5.2') {
+    throw new Error(`测试 11 失败: 期望 rawNames['glm-5.2']='z-ai/glm-5.2'，实际 ${JSON.stringify(candRes.rawNames)}`);
+  }
+  console.log('✓ 测试 11 通过: 候选清洗与原始完整标识映射一致。\n');
 
   console.log('>>> ModelSearchSelect 自动化测试全部绿灯通过！ <<<\n');
 }

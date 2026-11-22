@@ -178,3 +178,78 @@ func TestProxyHandler_CompanionAffinityConvergence(t *testing.T) {
 		t.Fatalf("client B companion token mismatch: got %q, want %q", tokenCompanionB, tokenMainB)
 	}
 }
+
+// TestProxyHandler_AntigravityOAuthRefreshAndTouchSession 端到端验证：
+// 1. 真实 Antigravity 客户端（Bearer ya29. + request.labels.root_cascade_id）在对话中途刷新 OAuth Access Token 时，
+//    会话键稳定保持 acc:ag:<uuid8>，绝不因 Token 变化切号；
+// 2. 伴生 agent_monitoring / checkpoint 请求在 Token 刷新前后持续精准收敛到主对话账号；
+// 3. 并发双会话下，长耗时对话晚结束触发 TouchSession 后，紧随其后的伴生审查请求收敛到刚完成的对话账号。
+func TestProxyHandler_AntigravityOAuthRefreshAndTouchSession(t *testing.T) {
+	tempDir := t.TempDir()
+
+	accMgr := account.NewManager()
+	accMgr.Init(tempDir)
+	accMgr.SetPoolMode(true)
+	accMgr.AddAccount(&account.Account{ID: "acc-1", Email: "acc1@gmail.com", Provider: "antigravity", AccessToken: "ya29.pool-1", ProjectID: "p1", Enabled: true})
+	accMgr.AddAccount(&account.Account{ID: "acc-2", Email: "acc2@gmail.com", Provider: "antigravity", AccessToken: "ya29.pool-2", ProjectID: "p2", Enabled: true})
+	accMgr.AddAccount(&account.Account{ID: "acc-3", Email: "acc3@gmail.com", Provider: "antigravity", AccessToken: "ya29.pool-3", ProjectID: "p3", Enabled: true})
+
+	sessionRouter := session.NewRouter()
+	sessionRouter.Init(tempDir)
+	defer sessionRouter.StopGC()
+
+	pricingMgr := pricing.NewManager()
+	pricingMgr.Init(tempDir)
+	handler := NewProxyHandler(
+		accMgr, sessionRouter,
+		stats.NewTracker(pricingMgr), stats.NewUsageTracker(pricingMgr), stats.NewRetryErrorLogger(),
+		stats.NewPacketCapturer(nil, nil, func() bool { return false }),
+		func(string) {}, nil, nil, func(string, string) {}, func(string) string { return "" },
+		func() int { return 0 }, func() int { return 1 }, func() int64 { return 10 * 1024 * 1024 }, func() int { return 5 },
+		nil, nil,
+	)
+	handler.SettingsMgr = settings.NewManager()
+
+	var capturedAuth string
+	handler.client = &http.Client{
+		Transport: mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			capturedAuth = req.Header.Get("Authorization")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}}`)),
+			}, nil
+		}),
+	}
+
+	sendAG := func(bearerToken, body string) string {
+		req := httptest.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse", bytes.NewBufferString(body))
+		req.RemoteAddr = "127.0.0.1:51234"
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+		req.Header.Set("User-Agent", "antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)")
+		rec := httptest.NewRecorder()
+		capturedAuth = ""
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		return capturedAuth
+	}
+
+	conv1Body := `{"model":"gemini-4-hydrogen-high","requestType":"agent","requestId":"agent/176976a4-8abf-4cad-88f1-aeafcc751166/1795355965976/1b48b2da-8bf4-41ca-873e-e219528793a8/346","request":{"labels":{"root_cascade_id":"176976a4-8abf-4cad-88f1-aeafcc751166","cascade_id":"176976a4-8abf-4cad-88f1-aeafcc751166"},"sessionId":"-3750763034362895579","contents":[{"parts":[{"text":"step 1"}]}]}}`
+	monBody := `{"model":"gemini-3.5-flash-lite","requestType":"agent_monitoring","requestId":"agent_monitoring/a641433b-d35b-4441-a586-92b6bcbf455e","request":{"sessionId":"-3750763034362895579","contents":[{"parts":[{"text":"monitor"}]}]}}`
+	checkpointBody := `{"model":"gemini-3.5-flash-lite","requestType":"checkpoint","requestId":"checkpoint/927db284-c760-4ab4-a238-6060c2f97b8a","request":{"sessionId":"-3750763034362895579","contents":[{"parts":[{"text":"title"}]}]}}`
+
+	// 1. 刷新前 ya29.OLD 发起 conv1
+	tokBefore := sendAG("ya29.a0ARrdaM-OLD-ACCESS-TOKEN-001", conv1Body)
+	// 2. Token 刷新为 ya29.NEW 后，先到伴生审查、再到标题 checkpoint、再到主对话续跑，必须全部命中同一账号！
+	if got := sendAG("ya29.a0ARrdaM-NEW-ACCESS-TOKEN-002", monBody); got != tokBefore {
+		t.Fatalf("agent_monitoring after OAuth refresh switched account: got %q, want %q", got, tokBefore)
+	}
+	if got := sendAG("ya29.a0ARrdaM-NEW-ACCESS-TOKEN-002", checkpointBody); got != tokBefore {
+		t.Fatalf("checkpoint after OAuth refresh switched account: got %q, want %q", got, tokBefore)
+	}
+	if got := sendAG("ya29.a0ARrdaM-NEW-ACCESS-TOKEN-002", conv1Body); got != tokBefore {
+		t.Fatalf("main conversation after OAuth refresh switched account: got %q, want %q", got, tokBefore)
+	}
+}

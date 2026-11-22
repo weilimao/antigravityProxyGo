@@ -52,6 +52,9 @@ const AIModelDefault = "gemini-2.5-flash-lite"
 // AIMaxOutputTokens 限制单次生成 token 上限,价格表本身很短(模型数×1行JSON)。
 const AIMaxOutputTokens = 8192
 
+// aiPricingBatchSize 控制单次提交给 AI 的模型数量上限,防止大批量请求触发检索截断或尾项幻觉。
+const aiPricingBatchSize = 6
+
 // AIPriceResult 是 Generate 返回给上层(IPC → 前端)的单模型定价结果。
 // 它与 ModelRate 严格分离:ModelRate 仍是 pricing.json 存储格式与计费匹配引擎的
 // 唯一契约(扩展会连锁破坏 CalculateCostBreakdown / 前端 get-pricing-res 渲染 /
@@ -60,11 +63,12 @@ const AIMaxOutputTokens = 8192
 // 到达前端的 AIPriceResult 由 aiPricingController 渲染成可编辑表格行,
 // 用户最终确认时仍只取 Rate 的 input/output/cached 组 batch 走 update-pricing-batch。
 type AIPriceResult struct {
-	Rate           ModelRate `json:"rate"`           // 估算/检索到的单价(前端入编辑框)
-	Grounded       bool      `json:"grounded"`        // 本次结果是否真经联网检索取到 grounding 来源
-	Estimated      bool      `json:"estimated"`       // AI 自标估算或后端 Cached 0.25× 兜底估算
-	AnchorConflict bool      `json:"anchorConflict"`  // 与 realPricingAnchor 真实厂商标价偏差 > 2x
-	Sources        []WebRef  `json:"sources"`        // grounding 引用的官方价页 URL,前端可点开核对
+	Rate           ModelRate `json:"rate"`                     // 估算/检索到的单价(前端入编辑框)
+	Grounded       bool      `json:"grounded"`                 // 本次结果是否真经联网检索取到 grounding 来源
+	Estimated      bool      `json:"estimated"`                // AI 自标估算或后端 Cached 0.25× 兜底估算
+	AnchorConflict bool      `json:"anchorConflict"`           // 与 realPricingAnchor 真实厂商标价偏差 > 2x
+	Sources        []WebRef  `json:"sources"`                  // grounding 引用的官方价页 URL,前端可点开核对
+	CanonicalModel string    `json:"canonicalModel,omitempty"` // 经 AI 别名归一化对齐到的公开标准型号 ID
 }
 
 // AIPriceGenerator 用一个 Antigravity 账号 token 直连 daily-cloudcode-pa,
@@ -86,8 +90,11 @@ type AIPriceGenerator struct {
 	endpointURL      string
 	client           *http.Client
 	customClient     bool
+	customEndpoint   bool
 	uaProvider       func() string
 	model            string
+	catalog          *PricingCatalog
+	catalogSet       bool
 }
 
 // AIPriceGeneratorOption 是 NewAIPriceGenerator 的可选项,用于覆盖默认端点/客户端/模型。
@@ -95,7 +102,10 @@ type AIPriceGeneratorOption func(*AIPriceGenerator)
 
 // WithAIEndpoint 覆盖直连端点(单测注入 httptest.Server.URL)。
 func WithAIEndpoint(url string) AIPriceGeneratorOption {
-	return func(g *AIPriceGenerator) { g.endpointURL = url }
+	return func(g *AIPriceGenerator) {
+		g.endpointURL = url
+		g.customEndpoint = true
+	}
 }
 
 // WithAIClient 覆盖 http.Client(单测注入指向 httptest 的 client)。
@@ -116,6 +126,14 @@ func WithAIModel(m string) AIPriceGeneratorOption {
 	return func(g *AIPriceGenerator) { g.model = m }
 }
 
+// WithAICatalog 显式注入公开价格目录(nil 表示跳过目录查价)。
+func WithAICatalog(c *PricingCatalog) AIPriceGeneratorOption {
+	return func(g *AIPriceGenerator) {
+		g.catalog = c
+		g.catalogSet = true
+	}
+}
+
 // NewAIPriceGenerator 构造一个 AI 定价生成器。getAccountTokens/refreshAccount 必填,
 // logFn 可为 nil。未指定 opts 时用 AIEndpointDefault / netutil.NewClient(120s) /
 // AIModelDefault。与 app_lifecycle.go 构造 PacketCapturer 的闭包注入一一对应。
@@ -129,12 +147,17 @@ func NewAIPriceGenerator(
 		getAccountTokens: getAccountTokens,
 		refreshAccount:   refreshAccount,
 		logFn:            logFn,
-		endpointURL:       AIEndpointDefault,
-		client:            netutil.NewClient(120 * time.Second),
-		model:             AIModelDefault,
+		endpointURL:      AIEndpointDefault,
+		client:           netutil.NewClient(120 * time.Second),
+		model:            AIModelDefault,
+		catalog:          DefaultPricingCatalog,
 	}
 	for _, opt := range opts {
 		opt(g)
+	}
+	// 单测注入自定义端点或客户端但未显式指定 catalog 时,默认关闭在线目录拉取以保持测试离线可控。
+	if !g.catalogSet && (g.customEndpoint || g.customClient) {
+		g.catalog = nil
 	}
 	return g
 }
@@ -164,6 +187,12 @@ func (g *AIPriceGenerator) Generate(models []string, accountId string, progressF
 // GenerateWithModel 允许显式指定用于生成的模型(如 gemini-2.5-flash, gemini-2.5-pro, claude-3-5-sonnet 等)。
 // 若 model 为空,则回退使用 g.model(默认 AIModelDefault)。
 func (g *AIPriceGenerator) GenerateWithModel(models []string, accountId string, model string, progressFn func(stage, status string)) (map[string]AIPriceResult, error) {
+	return g.GenerateWithOptions(models, accountId, model, nil, progressFn)
+}
+
+// GenerateWithOptions 支持传入原始完整模型标识映射(rawNameMap),并按「公开价格目录优先 +
+// AI 小批次联网检索补全」生成高准确度定价。
+func (g *AIPriceGenerator) GenerateWithOptions(models []string, accountId string, model string, rawNameMap map[string]string, progressFn func(stage, status string)) (map[string]AIPriceResult, error) {
 	result := make(map[string]AIPriceResult, len(models))
 	if len(models) == 0 {
 		return result, nil
@@ -180,7 +209,17 @@ func (g *AIPriceGenerator) GenerateWithModel(models []string, accountId string, 
 		targetModel = AIModelDefault
 	}
 
-	g.notifyProgress(progressFn, "fetch-token", "正在获取账号凭证...")
+	g.notifyProgress(progressFn, "fetch-token", "正在获取账号凭证与核对公开价格目录...")
+	catalogHits, remaining := resolveCandidatesFromCatalog(context.Background(), g.catalog, models, rawNameMap)
+	for k, v := range catalogHits {
+		result[k] = v
+	}
+	if len(remaining) == 0 {
+		g.notifyProgress(progressFn, "parse-result", "公开价格目录已完整匹配...")
+		g.notifyProgress(progressFn, "done", "生成完成")
+		return result, nil
+	}
+
 	accessToken, refreshToken, projectID, err := g.getAccountTokens(accountId)
 	if err != nil {
 		g.notifyProgress(progressFn, "error", "获取账号 Token 失败: "+err.Error())
@@ -194,55 +233,129 @@ func (g *AIPriceGenerator) GenerateWithModel(models []string, accountId string, 
 		projectID = "favorable-synapse-ttvcb"
 	}
 
-	// 先尝试带 googleSearch grounding 联网检索,失败再降级纯知识。
-	g.notifyProgress(progressFn, "grounding-search", fmt.Sprintf("正在使用模型 %s 联网检索各厂商官方定价页...", targetModel))
-	// text 与 sources 一起追踪本次(及可能降级重试后的最终)联网结果。
-	text, sources, err := g.generateOnce(accountId, accessToken, projectID, targetModel, models, true)
-	// grounding 失败(非 401,即非鉴权问题)则去掉 tools 重试一次纯知识。
-	if err != nil && !isAuthError(err) && isGroundingRejection(err) {
-		g.logf("grounding 工具被上游拒收(%v),降级为纯知识库生成", err)
-		g.notifyProgress(progressFn, "grounding-degraded", "联网检索被上游拒收,降级为知识库估算(结果将标「未联网」)")
-		text, sources, err = g.generateOnce(accountId, accessToken, projectID, targetModel, models, false)
-	}
-	// 401 鉴权失败 + 有 refreshToken → 刷新 token 后重试一次(与 packet.go:590 一致)。
-	if err != nil && isAuthError(err) && refreshToken != "" && g.refreshAccount != nil {
-		g.logf("Token 过期(账号 %s),刷新后重试...", accountId)
-		g.notifyProgress(progressFn, "token-refresh", "账号凭证过期,正在自动刷新...")
-		newToken, refreshErr := g.refreshAccount(accountId)
-		if refreshErr != nil {
-			g.notifyProgress(progressFn, "error", "账号 Token 过期且自动刷新失败")
-			return result, fmt.Errorf("账号 Token 过期且自动刷新失败: %v", refreshErr)
+	// Stage 2: 仅当注入了公开目录时,先由 AI 识别剩余非标型号对应的真实标准 ID,再二次查表。
+	if g.catalog != nil && len(remaining) > 0 {
+		g.notifyProgress(progressFn, "grounding-search", fmt.Sprintf("正在使用模型 %s 识别别名型号并二次核对公开价格目录...", targetModel))
+		aliasHits, stillRemaining := resolveRemainingViaAIAlias(context.Background(), g.catalog, remaining, rawNameMap, func(prompt string) (string, error) {
+			text, _, _, callErr := g.invokePromptWithAuthRetry(accountId, &accessToken, refreshToken, projectID, targetModel, prompt, false, nil)
+			return text, callErr
+		})
+		for k, v := range aliasHits {
+			result[k] = v
 		}
-		g.notifyProgress(progressFn, "grounding-search", fmt.Sprintf("凭证已刷新,正在使用模型 %s 联网检索厂商官方定价页...", targetModel))
-		// 刷新后优先按原 wantTools=true 重试(若 401 发生在 grounding 阶段而上游其实支持工具)。
-		text, sources, err = g.generateOnce(accountId, newToken, projectID, targetModel, models, true)
-		if err != nil && !isAuthError(err) && isGroundingRejection(err) {
-			text, sources, err = g.generateOnce(accountId, newToken, projectID, targetModel, models, false)
+		remaining = stillRemaining
+		if len(remaining) == 0 {
+			g.notifyProgress(progressFn, "parse-result", "公开价格目录已完整匹配...")
+			g.notifyProgress(progressFn, "done", "生成完成")
+			return result, nil
 		}
 	}
-	if err != nil {
-		g.notifyProgress(progressFn, "error", "生成失败: "+err.Error())
-		return result, err
+
+	batches := splitStringBatches(remaining, aiPricingBatchSize)
+	for idx, batch := range batches {
+		batchLabel := fmt.Sprintf("正在使用模型 %s 联网检索各厂商官方定价页...", targetModel)
+		if len(batches) > 1 {
+			batchLabel = fmt.Sprintf("正在使用模型 %s 联网检索官方定价 (%d/%d 批)...", targetModel, idx+1, len(batches))
+		}
+		g.notifyProgress(progressFn, "grounding-search", batchLabel)
+
+		prompt := BuildPricingPromptWithRawNames(batch, rawNameMap, true)
+		text, sources, usedGrounding, batchErr := g.invokePromptWithAuthRetry(accountId, &accessToken, refreshToken, projectID, targetModel, prompt, true, func(stage, msg string) {
+			g.notifyProgress(progressFn, stage, msg)
+		})
+		if batchErr != nil && !usedGrounding {
+			// invokePromptWithAuthRetry 内部已包含降级提示与 401 刷新重试
+		}
+		if batchErr != nil {
+			g.notifyProgress(progressFn, "error", "生成失败: "+batchErr.Error())
+			return result, batchErr
+		}
+
+		extracted := extractPricingJSON(text)
+		batchRes := buildResultMapWithRaw(batch, extracted, sources, len(sources) > 0, rawNameMap)
+		for k, v := range batchRes {
+			result[k] = v
+		}
 	}
 
 	g.notifyProgress(progressFn, "parse-result", "正在解析定价结果...")
-	grounded := len(sources) > 0
-	extracted := extractPricingJSON(text)
-	result = buildResultMap(models, extracted, sources, grounded)
 	g.notifyProgress(progressFn, "done", "生成完成")
 	return result, nil
 }
 
-// buildResultMap 统一组装 AI 生成的定价结果 map,供 Generate 与 GenerateByModel 共享:
-// - 按输入顺序组装,缺失模型补零并标 Estimated
-// - cached 单价未公布时按 input × 0.25 兜底并标 Estimated
-// - 合并 source_url 网页引用
-// - 比对 realPricingAnchor 真实标价,偏差 > 2x 时标记 AnchorConflict
+func splitStringBatches(items []string, size int) [][]string {
+	if size <= 0 || len(items) <= size {
+		return [][]string{items}
+	}
+	batches := make([][]string, 0, (len(items)+size-1)/size)
+	for i := 0; i < len(items); i += size {
+		end := i + size
+		if end > len(items) {
+			end = len(items)
+		}
+		batches = append(batches, items[i:end])
+	}
+	return batches
+}
+
+// buildResultMap 统一组装 AI 生成的定价结果 map,供单测与内部调用兼容使用。
 func buildResultMap(models []string, extracted map[string]aiPriceParsed, sources []WebRef, grounded bool) map[string]AIPriceResult {
+	return buildResultMapWithRaw(models, extracted, sources, grounded, nil)
+}
+
+// buildResultMapWithRaw 组装 AI 定价结果,支持精确/原始全名/去前缀/分隔符归一化四级对齐。
+func buildResultMapWithRaw(models []string, extracted map[string]aiPriceParsed, sources []WebRef, grounded bool, rawNameMap map[string]string) map[string]AIPriceResult {
+	normIndex := make(map[string]aiPriceParsed, len(extracted)*2)
+	for k, v := range extracted {
+		nk := normalizeModelSeparator(k)
+		if nk != "" {
+			if _, exists := normIndex[nk]; !exists {
+				normIndex[nk] = v
+			}
+		}
+		if slash := strings.LastIndex(k, "/"); slash >= 0 && slash+1 < len(k) {
+			base := strings.TrimSpace(k[slash+1:])
+			if base != "" {
+				if _, exists := normIndex[base]; !exists {
+					normIndex[base] = v
+				}
+				if nb := normalizeModelSeparator(base); nb != "" {
+					if _, exists := normIndex[nb]; !exists {
+						normIndex[nb] = v
+					}
+				}
+			}
+		}
+	}
+
+	lookupParsed := func(name string) (aiPriceParsed, bool) {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if p, ok := extracted[key]; ok {
+			return p, true
+		}
+		if rawNameMap != nil {
+			if raw := strings.ToLower(strings.TrimSpace(rawNameMap[name])); raw != "" {
+				if p, ok := extracted[raw]; ok {
+					return p, true
+				}
+				if p, ok := normIndex[normalizeModelSeparator(raw)]; ok {
+					return p, true
+				}
+			}
+		}
+		if p, ok := normIndex[key]; ok {
+			return p, true
+		}
+		if p, ok := normIndex[normalizeModelSeparator(key)]; ok {
+			return p, true
+		}
+		return aiPriceParsed{}, false
+	}
+
 	result := make(map[string]AIPriceResult, len(models))
 	for _, name := range models {
 		key := strings.ToLower(strings.TrimSpace(name))
-		parsed, ok := extracted[key]
+		parsed, ok := lookupParsed(name)
 		if !ok {
 			// AI 没按顺序返回或缺位:补零并标估算,前端表格仍渲染该行让用户手动填。
 			result[name] = AIPriceResult{
@@ -258,11 +371,10 @@ func buildResultMap(models []string, extracted map[string]aiPriceParsed, sources
 			// 无官方缓存定价时按输入单价 0.25 倍兜底估算,与 defaultPricing
 			// (claude 3→0.75=0.25×3、gpt-oss 0.15→0.0375=0.25×0.15)保持口径一致。
 			// 兜底估算一律标 Estimated,前端提示用户核对 cached。
-			rate.Cached = rate.Input * 0.25
+			rate.Cached = round6(rate.Input * 0.25)
 			estimated = true
 		}
-		// 单条来源 URL(AI 在 prompt 第 8 条返回的 source_url)优先并入 Sources,
-		// 与 SSE 帧里抽取的 grounding 来源合并展示。
+		// 单条来源 URL 优先并入 Sources。
 		rowSources := sources
 		if parsed.SourceURL != "" {
 			seen := false
@@ -280,9 +392,14 @@ func buildResultMap(models []string, extracted map[string]aiPriceParsed, sources
 				}
 			}
 		}
+		// 若模型明确标为估算且没有任何有效出处 URL,即使同批有其他模型触发过搜索也不虚标已联网。
+		rowGrounded := grounded
+		if parsed.Estimated && parsed.SourceURL == "" {
+			rowGrounded = false
+		}
 		result[name] = AIPriceResult{
 			Rate:           rate,
-			Grounded:       grounded,
+			Grounded:       rowGrounded,
 			Estimated:      estimated,
 			AnchorConflict: anchorConflictForModel(key, rate),
 			Sources:        rowSources,
@@ -298,7 +415,55 @@ func buildResultMap(models []string, extracted map[string]aiPriceParsed, sources
 //   - 鉴权错误(isAuthError):含 "HTTP 401" 文本 → 上层走 refreshAccount 重试
 //   - grounding 拒收(isGroundingRejection):HTTP 400 + grounding 关键词 → 上层去 tools 重试
 //   - 其他: 直接返回,上层不重试
-func (g *AIPriceGenerator) generateOnce(accountId, token, projectID string, model string, models []string, wantTools bool) (string, []WebRef, error) {
+func (g *AIPriceGenerator) invokePromptWithAuthRetry(
+	accountId string,
+	accessToken *string,
+	refreshToken string,
+	projectID string,
+	targetModel string,
+	prompt string,
+	wantTools bool,
+	onStage func(stage, status string),
+) (string, []WebRef, bool, error) {
+	text, sources, err := g.generatePromptOnce(accountId, *accessToken, projectID, targetModel, prompt, wantTools)
+	if wantTools && err != nil && !isAuthError(err) && isGroundingRejection(err) {
+		g.logf("grounding 工具被上游拒收(%v),降级为纯知识库生成", err)
+		if onStage != nil {
+			onStage("grounding-degraded", "联网检索被上游拒收,降级为知识库估算(结果将标「未联网」)")
+		}
+		noToolsPrompt := strings.ReplaceAll(prompt, "google_search", "公开定价记忆")
+		text, sources, err = g.generatePromptOnce(accountId, *accessToken, projectID, targetModel, noToolsPrompt, false)
+		return text, sources, false, err
+	}
+	if err != nil && isAuthError(err) && refreshToken != "" && g.refreshAccount != nil {
+		g.logf("Token 过期(账号 %s),刷新后重试...", accountId)
+		if onStage != nil {
+			onStage("token-refresh", "账号凭证过期,正在自动刷新...")
+		}
+		newToken, refreshErr := g.refreshAccount(accountId)
+		if refreshErr != nil {
+			return "", nil, wantTools, fmt.Errorf("账号 Token 过期且自动刷新失败: %v", refreshErr)
+		}
+		*accessToken = newToken
+		if onStage != nil {
+			onStage("grounding-search", fmt.Sprintf("凭证已刷新,正在使用模型 %s 联网检索厂商官方定价页...", targetModel))
+		}
+		text, sources, err = g.generatePromptOnce(accountId, *accessToken, projectID, targetModel, prompt, wantTools)
+		if wantTools && err != nil && !isAuthError(err) && isGroundingRejection(err) {
+			noToolsPrompt := strings.ReplaceAll(prompt, "google_search", "公开定价记忆")
+			text, sources, err = g.generatePromptOnce(accountId, *accessToken, projectID, targetModel, noToolsPrompt, false)
+			return text, sources, false, err
+		}
+	}
+	return text, sources, wantTools, err
+}
+
+func (g *AIPriceGenerator) generateOnce(accountId, token, projectID string, model string, models []string, rawNameMap map[string]string, wantTools bool) (string, []WebRef, error) {
+	prompt := BuildPricingPromptWithRawNames(models, rawNameMap, wantTools)
+	return g.generatePromptOnce(accountId, token, projectID, model, prompt, wantTools)
+}
+
+func (g *AIPriceGenerator) generatePromptOnce(accountId, token, projectID, model, prompt string, wantTools bool) (string, []WebRef, error) {
 	if g == nil || g.client == nil {
 		return "", nil, errors.New("AIPriceGenerator: nil service or client")
 	}
@@ -309,7 +474,6 @@ func (g *AIPriceGenerator) generateOnce(accountId, token, projectID string, mode
 	if targetModel == "" {
 		targetModel = AIModelDefault
 	}
-	prompt := buildPricingPrompt(models)
 	reqBodyMap := buildAIRequestEnvelope(projectID, prompt, targetModel, wantTools)
 	jsonBody, err := json.Marshal(reqBodyMap)
 	if err != nil {

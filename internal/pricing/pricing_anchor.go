@@ -32,22 +32,26 @@ var realPricingAnchor = map[string]ModelRate{
 	"gemini-2.5-flash":       {Input: 0.30, Output: 2.50, Cached: 0.075},
 	"gemini-2.5-flash-lite": {Input: 0.10, Output: 0.40, Cached: 0.025},
 
-	// Anthropic Claude 4.5 系列(官方公开价,anthropic.com/pricing)
+	// Anthropic Claude 4.5 / 4.6 系列(官方公开价,anthropic.com/pricing)
 	// Claude 写入缓存(prompt caching)命中读价为输入价的 0.1 倍。
 	"claude-sonnet-4-5": {Input: 3.00, Output: 15.00, Cached: 0.30},
 	"claude-opus-4-5":   {Input: 5.00, Output: 25.00, Cached: 0.50},
 	"claude-haiku-4-5":  {Input: 1.00, Output: 5.00, Cached: 0.10},
+	"claude-sonnet-4-6": {Input: 3.00, Output: 15.00, Cached: 0.30},
+	"claude-opus-4-6":   {Input: 5.00, Output: 25.00, Cached: 0.50},
 
 	// OpenAI GPT 系列(官方公开价,openai.com/api/pricing)
 	"gpt-5":        {Input: 1.25, Output: 10.00, Cached: 0.125},
 	"gpt-5-mini":   {Input: 0.25, Output: 2.00, Cached: 0.025},
 	"gpt-5-nano":   {Input: 0.05, Output: 0.40, Cached: 0.005},
+	"gpt-4o":       {Input: 2.50, Output: 10.00, Cached: 1.25},
+	"gpt-4o-mini":  {Input: 0.15, Output: 0.60, Cached: 0.075},
 	"gpt-oss-120b": {Input: 0.15, Output: 0.60, Cached: 0.0375},
 
 	// DeepSeek(官方公开价,deepseek.com/pricing)
-	// deepseek-chat(V3)缓存命中价为输入价的 ~5.2%(0.014/0.27);reasoner 无缓存定价时按输入价估算。
-	"deepseek-chat":     {Input: 0.27, Output: 1.10, Cached: 0.014},
-	"deepseek-reasoner": {Input: 0.55, Output: 2.19, Cached: 0.014},
+	// deepseek-chat(V3)缓存命中价为输入价的 0.1 倍;reasoner 缓存命中同样为 0.1 倍。
+	"deepseek-chat":     {Input: 0.27, Output: 1.10, Cached: 0.027},
+	"deepseek-reasoner": {Input: 0.55, Output: 2.19, Cached: 0.055},
 }
 
 // anchorConflictForModel 判定一条 AI 生成的单价结果是否与真实锚点价偏差过大。

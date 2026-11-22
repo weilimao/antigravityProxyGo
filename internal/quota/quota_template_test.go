@@ -120,3 +120,61 @@ func TestAntigravityQuota_DynamicUAProvider(t *testing.T) {
 		t.Fatalf("expected ideVersion 2.35.0, got %#v", metadata["ideVersion"])
 	}
 }
+
+func TestQuotaTemplate_SanitizesLoadCodeAssistProjectAndTraceHeaders(t *testing.T) {
+	q := NewQuotaService()
+	q.SetAntigravityVersionProviders(
+		func() string {
+			return "antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)"
+		},
+		func() string { return "2.34.0" },
+	)
+	q.SetRequestTemplate(func(pathNeedle string) (map[string]string, []byte, bool) {
+		if pathNeedle != "loadCodeAssist" {
+			return nil, nil, false
+		}
+		return map[string]string{
+			"User-Agent":                  "antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)",
+			"Content-Type":                "application/json",
+			"X-Cloudaicompanion-Trace-Id": "trace-from-acc-a",
+			"X-Goog-Sherlog-Link":         "https://sherlog.corp.example/123",
+			"X-Aicode-Trajectory-Id":      "traj-from-acc-a",
+			"Traceparent":                 "00-abcdef-1234-01",
+			"Tracestate":                  "rojo=1",
+			"X-Cloud-Trace-Context":       "trace/1",
+			"X-Goog-Request-Reason":       "user-initiated",
+		}, []byte(`{"cloudaicompanionProject":"secret-proj-acc-a","project":"secret-proj-acc-a","metadata":{"ideType":"ANTIGRAVITY","ideVersion":"2.29.0","duetProject":"duet-proj-acc-a","ideName":"antigravity"}}`), true
+	})
+
+	headers := q.antigravityUpstreamHeaders("loadCodeAssist", "ya29.acc-b")
+	for _, forbidden := range []string{
+		"X-Cloudaicompanion-Trace-Id",
+		"X-Goog-Sherlog-Link",
+		"X-Aicode-Trajectory-Id",
+		"Traceparent",
+		"Tracestate",
+		"X-Cloud-Trace-Context",
+	} {
+		if _, exists := headers[forbidden]; exists {
+			t.Errorf("trace/correlation header %q must be stripped from replay headers", forbidden)
+		}
+	}
+	if headers["X-Goog-Request-Reason"] != "user-initiated" {
+		t.Errorf("safe header X-Goog-Request-Reason was unexpectedly stripped: %#v", headers)
+	}
+
+	body := q.loadCodeAssistBody(headers["User-Agent"])
+	if _, exists := body["cloudaicompanionProject"]; exists {
+		t.Errorf("cloudaicompanionProject must be stripped from replayed loadCodeAssist body: %#v", body)
+	}
+	if _, exists := body["project"]; exists {
+		t.Errorf("project must be stripped from replayed loadCodeAssist body: %#v", body)
+	}
+	meta, _ := body["metadata"].(map[string]interface{})
+	if _, exists := meta["duetProject"]; exists {
+		t.Errorf("metadata.duetProject must be stripped: %#v", meta)
+	}
+	if meta["ideVersion"] != "2.34.0" || meta["pluginType"] != "CLOUD_CODE" {
+		t.Errorf("expected sanitized ideVersion=2.34.0 & pluginType=CLOUD_CODE, got %#v", meta)
+	}
+}

@@ -1,11 +1,7 @@
 package modelfetch
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"math/rand"
 	"net/http"
 	"sort"
@@ -14,7 +10,6 @@ import (
 	"time"
 
 	"antigravity-proxy/internal/account"
-	"antigravity-proxy/internal/netutil"
 )
 
 // DefaultCoreGatedModels 保留作为向后兼容字段及无差异模型时的基准参考集合。
@@ -469,90 +464,13 @@ func probeSingleAccountWithRetry(
 		return nil, fmt.Errorf("账号 AccessToken 为空")
 	}
 
-	projectID := acc.ProjectID
-	if projectID == "" && getStoredProject != nil {
-		projectID = getStoredProject(acc.Email)
-	}
-	if projectID == "" {
-		projectID = "favorable-synapse-ttvcb"
-	}
-
-	reqBody, _ := json.Marshal(map[string]string{
-		"project": projectID,
-	})
-
-	doReq := func(tok string) (int, []byte, error) {
-		req, err := http.NewRequestWithContext(context.Background(), "POST", "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels", bytes.NewBuffer(reqBody))
-		if err != nil {
-			return 0, nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+tok)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", ua)
-
-		var client *http.Client
-		if geminiInternalTransport != nil {
-			client = &http.Client{Timeout: 30 * time.Second, Transport: geminiInternalTransport}
-		} else {
-			accKey := acc.ID
-			if strings.TrimSpace(accKey) == "" {
-				accKey = acc.Email
-			}
-			client = netutil.GetAccountClient(accKey, 30*time.Second)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return 0, nil, err
-		}
-		defer resp.Body.Close()
-		b, rErr := io.ReadAll(resp.Body)
-		return resp.StatusCode, b, rErr
-	}
-
-	status, body, err := doReq(token)
-	if err != nil {
-		return nil, err
-	}
-
-	// 遇 401 自动刷新 Token 重试一次
+	status, models, err := fetchAntigravityAvailableModels(acc, token, ua, getStoredProject, true)
 	if status == http.StatusUnauthorized && refreshToken != nil {
 		if newTok, rErr := refreshToken(acc); rErr == nil && newTok != "" {
 			token = newTok
 			acc.SetAccessToken(newTok)
-			status, body, err = doReq(token)
-			if err != nil {
-				return nil, err
-			}
+			_, models, err = fetchAntigravityAvailableModels(acc, token, ua, getStoredProject, true)
 		}
 	}
-
-	if status != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d: %s", status, string(body))
-	}
-
-	var parsed struct {
-		Models map[string]struct {
-			DisplayName string `json:"displayName"`
-			Disabled    bool   `json:"disabled"`
-		} `json:"models"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("解析上游响应 JSON 失败: %w", err)
-	}
-
-	seen := make(map[string]bool, len(parsed.Models))
-	list := make([]string, 0, len(parsed.Models))
-	for k, v := range parsed.Models {
-		if v.Disabled || strings.HasSuffix(strings.ToLower(k), "-disabled") {
-			continue
-		}
-		norm := normalizeProbeModelID(k)
-		if norm == "" || seen[norm] {
-			continue
-		}
-		seen[norm] = true
-		list = append(list, norm)
-	}
-	sort.Strings(list)
-	return list, nil
+	return models, err
 }

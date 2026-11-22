@@ -3,6 +3,7 @@ package account
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"time"
 )
 
@@ -21,6 +22,9 @@ import (
 // 触发上游风控 + refresh_token 轮换竞态导致 invalid_grant 误停用(详见导入场景案例)。
 // 3 = 经验值:批量刷新推进够快,又远低于 xAI 风控阈值。
 const tokenRefreshMaxConcurrent = 3
+
+// cooldownCheckMaxConcurrent 限制冷却期到期批量配额探测的最大并发度，避免同出口 IP 瞬时并发脉冲。
+const cooldownCheckMaxConcurrent = 2
 
 // tokenRefreshSkewSec 是「access_token 仍有效」提前量(秒)。JWT exp 距当前 > 此值即跳过当前
 // tick 的刷新,避免对有效 token 无谓打刷新端点。reserved 10 分钟≈一个补刷窗口,临近再刷即可。
@@ -100,36 +104,43 @@ func (m *Manager) CheckCooldownAccounts() {
 		return
 	}
 
-	for _, acc := range cooldownAccounts {
-		// 异步刷新验证
-		go func(a *Account) {
-			fmt.Printf("[CooldownMonitor] Verifying quota for cooled account: %s\n", a.Email)
-			res, err := m.FetchQuota(a)
-			if err != nil {
-				// 刷新失败，冷静期在内存中顺延 5 分钟
-				m.Lock()
-				targetAcc := m.getAccountByIDLocked(a.ID)
-				if targetAcc != nil {
-					nextCooldown := time.Now().UnixNano()/int64(time.Millisecond) + 5*60*1000
-					targetAcc.CooldownUntil = nextCooldown
-					if targetAcc.Cooldowns != nil {
-						for k := range targetAcc.Cooldowns {
-							targetAcc.Cooldowns[k] = nextCooldown
+	go func(accounts []*Account) {
+		sem := make(chan struct{}, cooldownCheckMaxConcurrent)
+		for idx, acc := range accounts {
+			if idx > 0 {
+				time.Sleep(time.Duration(150+rand.Intn(300)) * time.Millisecond)
+			}
+			sem <- struct{}{}
+			go func(a *Account) {
+				defer func() { <-sem }()
+				fmt.Printf("[CooldownMonitor] Verifying quota for cooled account: %s\n", a.Email)
+				res, err := m.FetchQuota(a)
+				if err != nil {
+					// 刷新失败，冷静期在内存中顺延 5 分钟
+					m.Lock()
+					targetAcc := m.getAccountByIDLocked(a.ID)
+					if targetAcc != nil {
+						nextCooldown := time.Now().UnixNano()/int64(time.Millisecond) + 5*60*1000
+						targetAcc.CooldownUntil = nextCooldown
+						if targetAcc.Cooldowns != nil {
+							for k := range targetAcc.Cooldowns {
+								targetAcc.Cooldowns[k] = nextCooldown
+							}
 						}
 					}
+					m.Unlock()
+					// 优化：此处跳过全量 SaveAccountsFor 磁盘落盘。
+					// 账号原本已在磁盘上处于冷静期标记，后台定时探测失败无需对 70KB+ 号池大文件进行重复并发重写与 .bak 覆盖，
+					// 避免在高频探针下产生大量无效磁盘 I/O 抖动。当后续配额恢复或用户手动修改时会正常持久化。
+					return
 				}
-				m.Unlock()
-				// 优化：此处跳过全量 SaveAccountsFor 磁盘落盘。
-				// 账号原本已在磁盘上处于冷静期标记，后台定时探测失败无需对 70KB+ 号池大文件进行重复并发重写与 .bak 覆盖，
-				// 避免在高频探针下产生大量无效磁盘 I/O 抖动。当后续配额恢复或用户手动修改时会正常持久化。
-				return
-			}
 
-			if res != nil {
-				m.UpdateAccountQuota(a.ID, res)
-			}
-		}(acc)
-	}
+				if res != nil {
+					m.UpdateAccountQuota(a.ID, res)
+				}
+			}(acc)
+		}
+	}(cooldownAccounts)
 }
 
 func (m *Manager) StopCooldownMonitor() {
