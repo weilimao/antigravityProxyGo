@@ -515,6 +515,9 @@ func (sc *serveContext) routeForAttempt(attemptIndex int) (*routeOutcome, error)
 			}
 		}
 	}
+	// 若入站请求携带 gzip 压缩，在完成全部明文 JSON 改写后统一对齐出站编码（未改写零拷贝透传原包，已改写重压缩保持 gzip 头体一致）
+	finalReqBody = encodeOutboundRequestBody(sc.rawBodyBytes, finalReqBody, sc.plainBaseline, sc.inboundGzip, customHeaders)
+
 	// 路由完成:把 localTargetHost/Path + customHeaders + finalReqBody + poolAccount 打包返回,
 	// forward/classify 阶段读这些(原值); sc.targetHost/targetPath 在路由后保持 setup 原值不动。
 	return &routeOutcome{

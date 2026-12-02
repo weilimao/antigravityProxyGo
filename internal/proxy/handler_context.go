@@ -61,6 +61,9 @@ type serveContext struct {
 	targetHost    string // 原始 host —— 路由只改 routeOutcome.targetHost,不改这个
 	targetPath    string // 原始 path —— 同上
 	bodyBytes     []byte
+	rawBodyBytes  []byte // 入站原始字节(含 gzip 原文), 未改写时零拷贝直通
+	plainBaseline []byte // 解压后的初始明文快照, 用于精确判定是否发生过载荷改写
+	inboundGzip   bool   // 入站请求是否携带 Content-Encoding: gzip
 	currentModel  string
 	logPrefix     string
 	rawSessionKey string

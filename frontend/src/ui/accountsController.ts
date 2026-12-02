@@ -28,6 +28,10 @@ import {
     renderPoolErrorRetryButtonBadge,
     initPoolErrorRetryEvents
 } from './poolErrorRetryModal';
+import {
+    updateIdleCompactFromBackend,
+    initIdleCompactEvents
+} from './idleCompactModal';
 import { initGrokAccountModalEvents, writeGrokModalError, openGrokAccountModal } from './grokAccountModal';
 import { initGrokThawModalEvents } from './grokThawModal';
 import { initGrokCheckAuthEvents } from './grokCheckAuth';
@@ -390,6 +394,8 @@ export function initAccountsEvents() {
 
     // 号池报错重试与切号 Modal: 句柄赋值 + 事件绑定(抽离自 poolErrorRetryModal.ts)
     initPoolErrorRetryEvents();
+    // 会话不活跃超时自动压缩开关与配置 Modal(抽离自 idleCompactModal.ts)
+    initIdleCompactEvents();
 
     // NVIDIA 账号 Modal：句柄赋值 + 事件绑定（已抽离 nvidiaAccountModal.ts）
     initNvidiaAccountModalEvents();
@@ -907,6 +913,7 @@ export function initAccountsGlobalEvents() {
             // 分组子 Tab 被冲成空数组而偶发隐藏。
             state.lastBackendData = { ...(state.lastBackendData || {}), ...data };
             updatePoolErrorRetryFromBackend(data);
+            updateIdleCompactFromBackend(data);
             syncPreferLowTierFromBackend(state.lastBackendData);
             if (data && typeof data.activeChannel !== 'undefined') {
                 state.currentActiveChannel = data.activeChannel;

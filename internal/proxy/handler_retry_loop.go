@@ -89,6 +89,7 @@ func (sc *serveContext) runRetryLoop(w http.ResponseWriter, r *http.Request) {
 			if sc.h.sessionRouter != nil {
 				sc.h.sessionRouter.TouchSession(sc.sessionKey)
 			}
+			sc.h.recordSessionActivity(sc.sessionKey, sc.inTokens, sc.currentModel, sc.bodyBytes)
 			sc.logRequestToTracker(status, "")
 
 			if !isStreamed {

@@ -72,6 +72,19 @@ func (h *ProxyHandler) handleV1InternalPeripheralGuard(w http.ResponseWriter, ta
 		return true
 	}
 
+	// v2.37.0 新增 /v1internal:claimBankedQuotaReset：免登录态本地静默消化，防止无效占位 Token 直穿 Google 上游；
+	// 已登录原生账号态保持直连透传，不经号池切号误领其它账号额度。
+	if !isGoogleAuth && strings.Contains(strings.ToLower(targetPath), "claimbankedquotareset") {
+		if h != nil && h.logFn != nil {
+			h.logFn(fmt.Sprintf("🛡️ [防关联拦截] 本地拦截免登录客户端储备配额领取请求 (%s)", targetPath))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "2")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+		return true
+	}
+
 	return false
 }
 

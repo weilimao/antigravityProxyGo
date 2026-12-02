@@ -201,6 +201,9 @@ func (a *App) handleSettingsInvokeIPC(channel string, args []interface{}) (strin
 				a.pricingMgr.UpdatePath(newDir)
 				a.packetCap.UpdatePath(newDir)
 				a.sessionRouter.UpdatePath(newDir)
+				if a.activityTracker != nil {
+					a.activityTracker.UpdatePath(newDir)
+				}
 				a.quotaSvc.UpdatePath(newDir)
 				if a.relayUserMgr != nil {
 					a.relayUserMgr.UpdatePath(newDir)

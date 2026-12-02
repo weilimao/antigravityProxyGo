@@ -43,6 +43,7 @@ type App struct {
 	accountMgr        *account.Manager
 	workbuddyOAuthMgr *account.WorkBuddyOAuthManager
 	sessionRouter     *session.Router
+	activityTracker   *session.ActivityTracker
 	pricingMgr        *pricing.Manager
 	statsTracker      *stats.Tracker
 	aiPricingGen      *pricing.AIPriceGenerator

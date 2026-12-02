@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -350,26 +351,101 @@ func stripThoughtSignature(obj interface{}) {
 	}
 }
 
-// decompressIfNeeded returns the decompressed bytes if the headers indicate the content is gzipped.
-func decompressIfNeeded(body []byte, headers http.Header) []byte {
-	if len(body) == 0 {
-		return body
-	}
-	isGzip := false
-	if strings.Contains(strings.ToLower(headers.Get("Content-Encoding")), "gzip") {
-		isGzip = true
-	}
-	if isGzip {
-		reader, err := gzip.NewReader(bytes.NewReader(body))
-		if err == nil {
-			defer reader.Close()
-			decompressed, errRead := io.ReadAll(reader)
-			if errRead == nil {
-				return decompressed
+var errDecompressedBodyTooLarge = errors.New("decompressed request body exceeds maximum limit")
+
+// hasGzipContentEncoding checks whether headers declare gzip Content-Encoding (case-insensitive).
+func hasGzipContentEncoding(headers http.Header) bool {
+	for k, values := range headers {
+		if !strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
+		for _, v := range values {
+			if strings.Contains(strings.ToLower(v), "gzip") {
+				return true
 			}
 		}
 	}
-	return body
+	return false
+}
+
+// stripContentEncoding removes all Content-Encoding header variants.
+func stripContentEncoding(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	for k := range headers {
+		if strings.EqualFold(k, "Content-Encoding") {
+			delete(headers, k)
+		}
+	}
+}
+
+// decompressGzipLimited gunzips body with an optional decompressed byte limit (maxBytes > 0).
+func decompressGzipLimited(body []byte, maxBytes int64) ([]byte, error) {
+	reader, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+
+	if maxBytes > 0 {
+		decompressed, errRead := io.ReadAll(io.LimitReader(reader, maxBytes+1))
+		if errRead != nil {
+			return nil, errRead
+		}
+		if int64(len(decompressed)) > maxBytes {
+			return nil, errDecompressedBodyTooLarge
+		}
+		return decompressed, nil
+	}
+	return io.ReadAll(reader)
+}
+
+// compressGzip encodes payload using standard gzip compression.
+func compressGzip(body []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write(body); err != nil {
+		_ = gz.Close()
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// encodeOutboundRequestBody restores or re-gzips modified request payloads to stay consistent with Content-Encoding.
+func encodeOutboundRequestBody(rawBodyBytes, finalPlainBody, plainBaseline []byte, inboundGzip bool, headers http.Header) []byte {
+	if !inboundGzip {
+		return finalPlainBody
+	}
+	if len(rawBodyBytes) > 0 && bytes.Equal(finalPlainBody, plainBaseline) {
+		return rawBodyBytes
+	}
+	if gzBytes, err := compressGzip(finalPlainBody); err == nil {
+		if headers != nil {
+			headers.Set("Content-Length", strconv.Itoa(len(gzBytes)))
+		}
+		return gzBytes
+	}
+	stripContentEncoding(headers)
+	if headers != nil {
+		headers.Set("Content-Length", strconv.Itoa(len(finalPlainBody)))
+	}
+	return finalPlainBody
+}
+
+// decompressIfNeeded returns the decompressed bytes if the headers indicate the content is gzipped.
+func decompressIfNeeded(body []byte, headers http.Header) []byte {
+	if len(body) == 0 || !hasGzipContentEncoding(headers) {
+		return body
+	}
+	decompressed, err := decompressGzipLimited(body, 0)
+	if err != nil {
+		return body
+	}
+	return decompressed
 }
 
 // isGoogleOAuthToken 检查 Authorization 标头是否为官方 Google OAuth 访问令牌 (ya29.)

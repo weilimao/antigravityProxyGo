@@ -183,6 +183,7 @@
     <WorkBuddyAccountModal />
     <OpenCodeAccountModal />
     <PoolErrorRetryModal />
+    <IdleCompactModal />
     <AccountModelsModal />
   </div>
 </template>
@@ -222,8 +223,10 @@ import BenchmarkConfigModal from './components/modals/BenchmarkConfigModal.vue';
 import WorkBuddyAccountModal from './components/modals/WorkBuddyAccountModal.vue';
 import OpenCodeAccountModal from './components/modals/OpenCodeAccountModal.vue';
 import PoolErrorRetryModal from './components/modals/PoolErrorRetryModal.vue';
+import IdleCompactModal from './components/modals/IdleCompactModal.vue';
 import AccountModelsModal from './components/modals/AccountModelsModal.vue';
 import { initPoolErrorRetryEvents } from './ui/poolErrorRetryModal';
+import { initIdleCompactEvents } from './ui/idleCompactModal';
 import { initRemoteEvents } from './ui/remoteController';
 import { setLanguage, switchView, initDashboardEvents, initModelRangeFilter } from './ui/dashboard';
 import { ipcRenderer } from './shared/ipc';
@@ -413,6 +416,7 @@ onMounted(() => {
     initAutotriggerHistoryEvents();
     initAccountsGlobalEvents();
     initPoolErrorRetryEvents();
+    initIdleCompactEvents();
     initRepatchEvents();
     
     // Page-specific inits are now called from each page's onMounted hook

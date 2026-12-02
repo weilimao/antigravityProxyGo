@@ -71,7 +71,7 @@ func (h *ProxyHandler) ResetRemoteClient() {
 }
 
 // forwardThroughRemote 处理客户端模式下的 HTTP 请求路由，将请求在 TLS 层上中继至远端服务器并执行流式转发与抓包
-func (h *ProxyHandler) forwardThroughRemote(w http.ResponseWriter, r *http.Request, bodyBytes []byte, targetHost, targetPath string, rr RemoteRelayInterface) {
+func (h *ProxyHandler) forwardThroughRemote(w http.ResponseWriter, r *http.Request, bodyBytes, rawBodyBytes, plainBaseline []byte, inboundGzip bool, targetHost, targetPath string, rr RemoteRelayInterface) {
 	startTime := time.Now()
 	firstByteRec := stats.NewFirstByteRecorder(startTime)
 	relayAPIKeyID, _ := r.Context().Value(RelayAPIKeyCtxKey).(string)
@@ -91,17 +91,21 @@ func (h *ProxyHandler) forwardThroughRemote(w http.ResponseWriter, r *http.Reque
 			timeoutSec = val
 		}
 	}
+	outboundHeaders := r.Header.Clone()
+	wireBody := encodeOutboundRequestBody(rawBodyBytes, bodyBytes, plainBaseline, inboundGzip, outboundHeaders)
+	outboundHeaders.Del("Content-Length")
+
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeoutSec)*time.Second)
 	defer cancel()
-	proxyReq, errReq := http.NewRequestWithContext(ctx, r.Method, targetUrl, bytes.NewReader(bodyBytes))
+	proxyReq, errReq := http.NewRequestWithContext(ctx, r.Method, targetUrl, bytes.NewReader(wireBody))
 	if errReq != nil {
 		h.logFn(fmt.Sprintf("❌ Failed to create remote forward request: %v", errReq))
 		http.Error(w, errReq.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	// 2. 复制原始请求头
-	for k, values := range r.Header {
+	// 2. 复制出站请求头
+	for k, values := range outboundHeaders {
 		proxyReq.Header[k] = values
 	}
 	proxyReq.Header.Set("Host", targetHost)

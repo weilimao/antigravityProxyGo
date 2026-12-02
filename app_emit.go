@@ -45,6 +45,7 @@ func (a *App) emitAccountsRes() {
 		"antigravityWorkerProxyEnabled": a.settingsMgr.IsAntigravityWorkerProxyEnabled(),
 		"antigravityWorkerProxyUrl":     a.settingsMgr.GetAntigravityWorkerProxyURL(),
 		"poolErrorRetry":                a.settingsMgr.GetPoolErrorRetry(),
+		"idleCompact":                   a.settingsMgr.GetIdleCompactConfig(),
 		"preferLowTierAccount":          a.accountMgr.GetPreferLowTierAccount(),
 	})
 }

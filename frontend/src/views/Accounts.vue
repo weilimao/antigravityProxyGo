@@ -79,6 +79,19 @@
                         <span data-i18n="poolErrorRetryBtnLabel">重试与切号</span>
                     </button>
                 </div>
+                <!-- 会话不活跃超时自动压缩开关与配置（默认关闭，用户按需开启） -->
+                <div class="flex items-center gap-1.5 ml-1 pl-2 border-l border-outline-variant/20" id="idleCompactControlWrap">
+                    <label class="flex items-center gap-1 cursor-pointer" title="开启后，当会话上下文达标且超过不活跃时间再对话时，自动先调用摘要模型压缩历史以减少云端缓存过期后的 0 命中额度消耗" data-i18n-title="idleCompactQuickToggleTip">
+                        <input type="checkbox" id="idleCompactQuickToggle" class="sr-only peer" />
+                        <span class="text-[12px] font-medium text-on-surface dark:text-white whitespace-nowrap peer-checked:text-primary dark:peer-checked:text-primary-fixed-dim" data-i18n="idleCompactQuickToggleLabel">超时压缩</span>
+                        <span class="relative inline-block w-7 h-3.5 bg-slate-300 dark:bg-white/10 rounded-full peer-checked:bg-primary transition-colors peer-checked:after:translate-x-3 after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-3 after:h-3 after:bg-white dark:after:bg-slate-200 after:rounded-full after:shadow-sm after:transition-transform"></span>
+                    </label>
+                    <button type="button" id="btnOpenIdleCompact" onclick="window.openIdleCompactModal && window.openIdleCompactModal()" class="flex items-center gap-1 px-2 py-1 text-[12px] font-medium text-outline dark:text-outline-variant bg-slate-100 dark:bg-white/5 hover:border-primary/40 hover:bg-primary/10 hover:text-primary rounded-lg border border-outline-variant/30 transition-all select-none cursor-pointer whitespace-nowrap" data-i18n-title="idleCompactBtnTip" title="配置超时自动压缩的活跃时间阈值、上下文门槛及摘要模型">
+                        <span class="material-symbols-outlined text-[14px]">compress</span>
+                        <span data-i18n="idleCompactBtnLabel">配置</span>
+                        <span id="idleCompactBadgeText" class="hidden text-[10px] font-mono px-1 rounded bg-primary/15 text-primary dark:text-primary-fixed-dim"></span>
+                    </button>
+                </div>
             </div>
 
             <div class="flex items-center gap-2 bg-slate-50/50 dark:bg-white/5 px-3 py-1.5 rounded-lg border border-outline-variant/30 flex-shrink-0 hidden" id="nvidiaLBModeContainer">

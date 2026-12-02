@@ -472,3 +472,40 @@ func TestGetOrAssignAccount_CompanionAffinity(t *testing.T) {
 	}
 }
 
+func TestRouter_HasBinding(t *testing.T) {
+	r := NewRouter()
+	key := "acc:ag:11223344"
+
+	if r.HasBinding(key) {
+		t.Fatalf("expected HasBinding=false for unbound session")
+	}
+	if r.HasBinding(" ") {
+		t.Fatalf("expected HasBinding=false for blank sessionKey")
+	}
+
+	acc := &account.Account{ID: "acc-1", Email: "acc1@gmail.com"}
+	_ = r.GetOrAssignAccount(key, []*account.Account{acc}, nil)
+	if !r.HasBinding(key) {
+		t.Fatalf("expected HasBinding=true right after GetOrAssignAccount")
+	}
+
+	// 模拟已超过 30 分钟 sessionTTLMS 但后台 GC 尚未扫描清理的旧条目：应立即判定为无效绑定
+	expiredMS := (time.Now().UnixNano() / int64(time.Millisecond)) - sessionTTLMS - 1000
+	r.Lock()
+	r.sessionMap[key] = SessionEntry{AccountID: acc.ID, LastActive: expiredMS}
+	r.Unlock()
+	if r.HasBinding(key) {
+		t.Fatalf("expected HasBinding=false once binding exceeds 30m sessionTTLMS")
+	}
+
+	// 恢复有效后手动解绑，应立刻返回 false
+	_ = r.GetOrAssignAccount(key, []*account.Account{acc}, nil)
+	if !r.HasBinding(key) {
+		t.Fatalf("expected HasBinding=true after re-assign")
+	}
+	r.UnbindSession(key)
+	if r.HasBinding(key) {
+		t.Fatalf("expected HasBinding=false after UnbindSession")
+	}
+}
+

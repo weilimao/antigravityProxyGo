@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,6 +52,10 @@ type ProxyHandler struct {
 	// 流式 SSE 心跳/帧缓冲可选覆盖参数（零值采用默认 10s / 256KB，主要便于确定性测试注入）
 	sseHeartbeatInterval time.Duration
 	sseMaxBufferBytes    int
+
+	// 会话活跃度追踪与超时自动压缩
+	activityTracker *session.ActivityTracker
+	idleCompactor   *IdleCompactor
 }
 
 func NewProxyHandler(
@@ -72,7 +77,7 @@ func NewProxyHandler(
 	relayStatsCallback func(allocatedAccount, userID, apiKeyID, modelName string, inTokens, outTokens, cachedTokens int, method, host, path, sessionID string, durationMs, firstByteMs int64, statusCode int, reqID string),
 	relayQuotaCheck func(userID, apiKeyID, modelName string) error,
 ) *ProxyHandler {
-	return &ProxyHandler{
+	h := &ProxyHandler{
 		accountMgr:             accountMgr,
 		sessionRouter:          sessionRouter,
 		statsTracker:           statsTracker,
@@ -91,7 +96,80 @@ func NewProxyHandler(
 		relayStatsCallback:     relayStatsCallback,
 		relayQuotaCheck:        relayQuotaCheck,
 		client:                 netutil.NewClient(10 * time.Minute),
+		activityTracker:        session.NewActivityTracker(),
 	}
+	h.idleCompactor = NewIdleCompactor(
+		nil,
+		h.activityTracker,
+		accountMgr,
+		sessionRouter,
+		getStoredProject,
+		h.client,
+		logFn,
+	)
+	h.idleCompactor.SetTokenRefresh(tokenRefresh)
+	return h
+}
+
+// SetActivityTracker 注入共享的会话活跃度追踪器并同步绑定至超时自动压缩器。
+func (h *ProxyHandler) SetActivityTracker(t *session.ActivityTracker) {
+	if h == nil {
+		return
+	}
+	h.activityTracker = t
+	if h.idleCompactor != nil {
+		h.idleCompactor.SetActivityTracker(t)
+	}
+}
+
+// SetIdleCompactor 显式覆盖超时自动压缩器（便于测试或自定义装配）。
+func (h *ProxyHandler) SetIdleCompactor(ic *IdleCompactor) {
+	if h == nil {
+		return
+	}
+	h.idleCompactor = ic
+}
+
+func (h *ProxyHandler) ensureIdleCompactor() *IdleCompactor {
+	if h == nil {
+		return nil
+	}
+	if h.idleCompactor == nil {
+		h.idleCompactor = NewIdleCompactor(
+			h.SettingsMgr,
+			h.activityTracker,
+			h.accountMgr,
+			h.sessionRouter,
+			h.getStoredProject,
+			h.client,
+			h.logFn,
+		)
+		h.idleCompactor.SetTokenRefresh(h.tokenRefresh)
+		return h.idleCompactor
+	}
+	if h.SettingsMgr != nil {
+		h.idleCompactor.SetSettingsManager(h.SettingsMgr)
+	}
+	if h.activityTracker != nil {
+		h.idleCompactor.SetActivityTracker(h.activityTracker)
+	}
+	if h.client != nil {
+		h.idleCompactor.SetHTTPClient(h.client)
+	}
+	if h.tokenRefresh != nil {
+		h.idleCompactor.SetTokenRefresh(h.tokenRefresh)
+	}
+	return h.idleCompactor
+}
+
+func (h *ProxyHandler) recordSessionActivity(sessionKey string, inTokens int, model string, reqBody []byte) {
+	if h == nil || h.activityTracker == nil || sessionKey == "" {
+		return
+	}
+	if session.IsCompanionRequestPayload(reqBody) {
+		return
+	}
+	h.activityTracker.Record(sessionKey, inTokens, model)
 }
 
 // isRetryEnabled 判断是否启用全局代理重试。优先使用注入函数（便于单元测试），
@@ -135,12 +213,35 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	bodyReadStart := time.Now()
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+	rawBodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
 	if err != nil {
 		http.Error(w, "Failed to read request body", http.StatusInternalServerError)
 		return
 	}
 	r.Body.Close()
+
+	// 若入站请求头声明 Content-Encoding: gzip (如 Antigravity v2.37.0+ 的 gzipWrapper)，
+	// 先执行有界解压得到明文 JSON 供后续 project 捕获、Session 提取与跨号改写使用；
+	// 在出站前再由 encodeOutboundRequestBody 按是否改写决定原样透传或重压缩。
+	bodyBytes := rawBodyBytes
+	var plainBaseline []byte
+	inboundGzip := len(rawBodyBytes) > 0 && hasGzipContentEncoding(r.Header)
+	if inboundGzip {
+		decompressed, errDecomp := decompressGzipLimited(rawBodyBytes, maxBodyBytes)
+		if errDecomp != nil {
+			if errors.Is(errDecomp, errDecompressedBodyTooLarge) {
+				http.Error(w, "Decompressed request body exceeds maximum limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if h.logFn != nil {
+				h.logFn(fmt.Sprintf("⚠️ [Gzip 解压回退] 请求声明 gzip 但解压失败，按原始字节透传: %v", errDecomp))
+			}
+			inboundGzip = false
+		} else {
+			bodyBytes = decompressed
+			plainBaseline = bytes.Clone(decompressed)
+		}
+	}
 
 	// 对来自 18444 第三方中继或新版 IDE 插件的流式接口注入自定义提示词前缀 (官方原生 Antigravity 客户端保持原始载荷透传)
 	if (relayUserID != "" || isNewIDEPlugin(r.Header.Get("User-Agent"))) && h.SettingsMgr != nil && len(bodyBytes) > 0 && isRealModelRequest(r.URL.Path) {
@@ -302,7 +403,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				isLocalRelayLoop = true
 			}
 			if !isLocalRelayLoop {
-				h.forwardThroughRemote(w, r, bodyBytes, targetHost, targetPath, rr)
+				h.forwardThroughRemote(w, r, bodyBytes, rawBodyBytes, plainBaseline, inboundGzip, targetHost, targetPath, rr)
 				return
 			}
 		}
@@ -509,8 +610,23 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 代理侧会话不活跃超时自动压缩（默认关闭；优先在 18444 二次压缩前执行并阻止双重压缩）
+	idleCompacted := false
+	if ic := h.ensureIdleCompactor(); ic != nil && len(bodyBytes) > 0 {
+		compactMeta := IdleCompactRequestMeta{
+			TargetHost:       targetHost,
+			InboundUserAgent: inboundUA,
+		}
+		if newBytes, compacted := ic.ProcessRequest(r.Context(), sessionKey, currentModel, bodyBytes, targetPath, compactMeta); compacted && len(newBytes) > 0 {
+			bodyBytes = newBytes
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			r.ContentLength = int64(len(bodyBytes))
+			idleCompacted = true
+		}
+	}
+
 	// 代理侧主动会话优化与压缩核心 (仅针对 18444 第三方平台调用打到 18443 时生效，原生 Antigravity 客户端保持原始请求体透传)
-	if relayUserID != "" && h.SettingsMgr != nil && len(bodyBytes) > 0 && strings.Contains(strings.ToLower(targetPath), "generatecontent") {
+	if !idleCompacted && relayUserID != "" && h.SettingsMgr != nil && len(bodyBytes) > 0 && strings.Contains(strings.ToLower(targetPath), "generatecontent") {
 		if h.logFn != nil {
 			h.logFn(fmt.Sprintf("🔍 [18443 劫持诊断] 收到模型请求 | sessionKey: %s | targetPath: %s", sessionKey, targetPath))
 		}
@@ -621,6 +737,9 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		targetHost:    targetHost,
 		targetPath:    targetPath,
 		bodyBytes:     bodyBytes,
+		rawBodyBytes:  rawBodyBytes,
+		plainBaseline: plainBaseline,
+		inboundGzip:   inboundGzip,
 		currentModel:  currentModel,
 		logPrefix:     logPrefix,
 		rawSessionKey: rawSessionKey,

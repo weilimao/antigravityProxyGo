@@ -261,7 +261,9 @@ type Config struct {
 	BenchmarkPrompt          string   `json:"benchmarkPrompt,omitempty"`
 	BenchmarkTimeoutMs       int      `json:"benchmarkTimeoutMs,omitempty"`
 	// PoolErrorRetry 是号池遇到上游报错状态码时直接重试或切换下一个号的自由配置。
-	PoolErrorRetry           PoolErrorRetryConfig `json:"poolErrorRetry,omitempty"`
+	PoolErrorRetry PoolErrorRetryConfig `json:"poolErrorRetry,omitempty"`
+	// IdleCompact 是代理侧会话不活跃超时自动压缩配置（默认关闭，用户按需在号池上方开启）。
+	IdleCompact IdleCompactConfig `json:"idleCompact,omitempty"`
 }
 
 // DefaultOcrModel 默认为空，由管理控制台平台配置驱动。
@@ -303,6 +305,8 @@ type ManagerInterface interface {
 	SetIsInterceptMode(mode bool) error
 	GetPoolErrorRetry() PoolErrorRetryConfig
 	SetPoolErrorRetry(cfg PoolErrorRetryConfig) error
+	GetIdleCompactConfig() IdleCompactConfig
+	SetIdleCompactConfig(cfg IdleCompactConfig) error
 	GetAutoStart() bool
 	SetAutoStart(enabled bool) error
 	GetSilentStart() bool

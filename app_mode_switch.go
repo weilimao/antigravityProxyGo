@@ -156,6 +156,9 @@ func (a *App) switchToServerMode() error {
 	if a.sessionRouter != nil {
 		a.sessionRouter.UpdatePath(sandboxDir)
 	}
+	if a.activityTracker != nil {
+		a.activityTracker.UpdatePath(sandboxDir)
+	}
 	if a.quotaSvc != nil {
 		a.quotaSvc.UpdatePath(sandboxDir)
 	}
@@ -281,6 +284,9 @@ func (a *App) switchToLocalMode() {
 	}
 	if a.sessionRouter != nil {
 		a.sessionRouter.UpdatePath(targetDataDir)
+	}
+	if a.activityTracker != nil {
+		a.activityTracker.UpdatePath(targetDataDir)
 	}
 	if a.quotaSvc != nil {
 		a.quotaSvc.UpdatePath(targetDataDir)

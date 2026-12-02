@@ -266,3 +266,34 @@ func extractStructuredSessionSuffix(reqBody []byte, bodyStr string) (string, boo
 
 	return "", true
 }
+
+// IsCompanionRequestPayload 判断给定 JSON 请求体是否属于官方无上下文伴生/辅助请求
+// （如 agent_monitoring / checkpoint / context_check / web_search / tab / autocomplete 等）。
+// 供上层代理复用权威伴生类型名单，禁止伴生请求触发上下文压缩或污染会话活跃度记录。
+func IsCompanionRequestPayload(reqBody []byte) bool {
+	if len(reqBody) == 0 {
+		return false
+	}
+	var meta v1InternalSessionMeta
+	if err := json.Unmarshal(reqBody, &meta); err != nil {
+		return false
+	}
+	if isCompanionRequestTypeName(meta.RequestType) {
+		return true
+	}
+	if meta.RequestID != "" {
+		if _, isComp := parseAntigravityRequestID(meta.RequestID); isComp {
+			return true
+		}
+	}
+	return false
+}
+
+// HasSubSessionSuffix 判断 sessionKey 是否带有明确的子会话后缀（排除无后缀伴生裸键）。
+func HasSubSessionSuffix(sessionKey string) bool {
+	if strings.TrimSpace(sessionKey) == "" {
+		return false
+	}
+	_, subSuffix := parseBaseSessionKey(sessionKey)
+	return subSuffix != ""
+}

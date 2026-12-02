@@ -698,6 +698,22 @@ func (r *Router) GetBindings() []SessionBindingInfo {
 	return res
 }
 
+// HasBinding 判断指定会话键当前是否存在于会话绑定表（sessionMap）中且仍在 30 分钟有效期内。
+// 若返回 false，说明该会话未在「会话绑定关系」中显示（如久未对话已过期淘汰、代理重启清理、手动解绑/清空或历史老会话）。
+func (r *Router) HasBinding(sessionKey string) bool {
+	if r == nil || strings.TrimSpace(sessionKey) == "" {
+		return false
+	}
+	now := time.Now().UnixNano() / int64(time.Millisecond)
+	r.RLock()
+	entry, found := r.sessionMap[sessionKey]
+	r.RUnlock()
+	if !found {
+		return false
+	}
+	return now-entry.LastActive <= sessionTTLMS
+}
+
 // UnbindSession 解绑单个指定会话
 func (r *Router) UnbindSession(sessionKey string) bool {
 	r.Lock()

@@ -377,6 +377,23 @@ func (a *App) handleAccountsSendIPC(channel string, args []interface{}) bool {
 		a.emitAccountsRes()
 		return true
 
+	case "accounts:set-idle-compact":
+		cfgJSON := getStringArg(0)
+		var cfg settings.IdleCompactConfig
+		if strings.TrimSpace(cfgJSON) != "" {
+			_ = json.Unmarshal([]byte(cfgJSON), &cfg)
+		} else if len(args) > 0 {
+			if b, err := json.Marshal(args[0]); err == nil {
+				_ = json.Unmarshal(b, &cfg)
+			}
+		}
+		_ = a.settingsMgr.SetIdleCompactConfig(cfg)
+		saved := a.settingsMgr.GetIdleCompactConfig()
+		a.AddLog(fmt.Sprintf("🗜️ [超时自动压缩] 配置已更新: 启用=%v, 不活跃阈值=%ds, 上下文门槛=%d tokens, 摘要模型=%s, 保留轮次=%d",
+			saved.Enabled, saved.IdleThresholdSecs, saved.MinContextTokens, saved.SummaryModel, saved.KeepRecentTurns))
+		a.emitAccountsRes()
+		return true
+
 	case "channel:switch":
 		a.accountMgr.SetActiveChannel(getStringArg(0))
 		a.emitAccountsRes()

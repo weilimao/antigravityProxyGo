@@ -195,6 +195,10 @@ func (a *App) startup(ctx context.Context) {
 
 	a.accountMgr.Init(activeDir)
 	a.sessionRouter.Init(activeDir)
+	if a.activityTracker == nil {
+		a.activityTracker = session.NewActivityTracker()
+	}
+	a.activityTracker.Init(activeDir)
 
 	// 5. Initialize Auto Trigger Task Scheduler
 	a.autoTriggerScheduler = autotrigger.NewScheduler(
@@ -358,6 +362,7 @@ func (a *App) startup(ctx context.Context) {
 		a.relayAuthorize,
 	)
 	proxyHandler.SettingsMgr = a.settingsMgr
+	proxyHandler.SetActivityTracker(a.activityTracker)
 
 	a.proxyEngine = proxy.NewProxyEngine(proxyHandler, a.AddLog, func(isRunning bool) {
 		a.emitEvent("state", isRunning)

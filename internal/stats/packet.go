@@ -314,6 +314,48 @@ func ResolvePacketSource(reqHeaders interface{}) string {
 	return "未知"
 }
 
+// parsePacketBodyForCapture 对抓包请求/响应载荷做按需 gzip 解压（带 2MB 上限保护）并转换为可读 JSON 或字符串。
+func parsePacketBodyForCapture(body []byte, headers map[string][]string) interface{} {
+	if len(body) == 0 {
+		return nil
+	}
+	isGzip := false
+	for k, values := range headers {
+		if strings.EqualFold(k, "Content-Encoding") {
+			for _, v := range values {
+				if strings.Contains(strings.ToLower(v), "gzip") {
+					isGzip = true
+					break
+				}
+			}
+		}
+		if isGzip {
+			break
+		}
+	}
+
+	decompressedBody := body
+	if isGzip {
+		reader, err := gzip.NewReader(bytes.NewReader(body))
+		if err == nil {
+			defer reader.Close()
+			const maxCaptureGunzipBytes = 2 * 1024 * 1024
+			decompressed, errRead := io.ReadAll(io.LimitReader(reader, maxCaptureGunzipBytes))
+			if errRead == nil {
+				decompressedBody = decompressed
+			}
+		}
+	}
+
+	if len(decompressedBody) > 50000 {
+		return string(decompressedBody[:50000]) + "... [已截断，防止内存溢出]"
+	}
+	if json.Valid(decompressedBody) {
+		return json.RawMessage(decompressedBody)
+	}
+	return string(decompressedBody)
+}
+
 func (pc *PacketCapturer) SavePacket(method, host, urlPath string, reqHeaders map[string][]string, reqBody []byte, resHeaders map[string][]string, resBody []byte, statusCode int) *CapturedPacket {
 	if pc.enablePacketCapture != nil && !pc.enablePacketCapture() {
 		return nil
@@ -328,51 +370,8 @@ func (pc *PacketCapturer) SavePacket(method, host, urlPath string, reqHeaders ma
 	}
 	targetKey := pc.GetPacketKey(method, host, cleanPath)
 
-	var parsedReqBody interface{}
-	if len(reqBody) > 0 {
-		if len(reqBody) > 50000 {
-			parsedReqBody = string(reqBody[:50000]) + "... [已截断，防止内存溢出]"
-		} else if json.Valid(reqBody) {
-			parsedReqBody = json.RawMessage(reqBody)
-		} else {
-			parsedReqBody = string(reqBody)
-		}
-	}
-
-	var parsedResBody interface{}
-	if len(resBody) > 0 {
-		isGzip := false
-		for k, values := range resHeaders {
-			if strings.ToLower(k) == "content-encoding" {
-				for _, v := range values {
-					if strings.Contains(strings.ToLower(v), "gzip") {
-						isGzip = true
-						break
-					}
-				}
-			}
-		}
-
-		decompressedResBody := resBody
-		if isGzip {
-			reader, err := gzip.NewReader(bytes.NewReader(resBody))
-			if err == nil {
-				defer reader.Close()
-				decompressed, errRead := io.ReadAll(reader)
-				if errRead == nil {
-					decompressedResBody = decompressed
-				}
-			}
-		}
-
-		if len(decompressedResBody) > 50000 {
-			parsedResBody = string(decompressedResBody[:50000]) + "... [已截断，防止内存溢出]"
-		} else if json.Valid(decompressedResBody) {
-			parsedResBody = json.RawMessage(decompressedResBody)
-		} else {
-			parsedResBody = string(decompressedResBody)
-		}
-	}
+	parsedReqBody := parsePacketBodyForCapture(reqBody, reqHeaders)
+	parsedResBody := parsePacketBodyForCapture(resBody, resHeaders)
 
 	cleanHeaders := func(headers map[string][]string) map[string]string {
 		res := make(map[string]string)

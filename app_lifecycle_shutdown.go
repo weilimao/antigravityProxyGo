@@ -197,6 +197,9 @@ func (a *App) shutdown() {
 				if a.sessionRouter != nil {
 					a.sessionRouter.SaveToDisk()
 				}
+				if a.activityTracker != nil {
+					a.activityTracker.SaveToDisk()
+				}
 				return nil
 			},
 		},
