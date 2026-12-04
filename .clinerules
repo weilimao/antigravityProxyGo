@@ -17,3 +17,7 @@
   2. 是否在 `app.go` 暴露了前后端绑定的事件名称？
   3. 是否在前端补充了界面交互与 ipcRenderer 数据通信？
 - 切忌“管杀不管埋”，任何全栈维度的修改必须闭环。
+
+## 4. 发版与日志规范 (Release Notes Discipline)
+- `.github/workflows/build.yml` 直接读取仓库根目录 `release-notes.md`（`body_path: release-notes.md`）作为每次 GitHub Release 的发布正文。
+- **每次发版必须先清空 `release-notes.md` 中的所有历史版本更新日志，仅保留当前新版本的更新内容**，严禁跨版本叠加累积历史日志。

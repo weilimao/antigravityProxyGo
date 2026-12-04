@@ -37,11 +37,13 @@ type routeOutcome struct {
 	targetPath    string
 	customHeaders http.Header
 	finalReqBody  []byte
+	useHTTP2      bool
 }
 
 type forwardOutcome struct {
 	status    int
 	headers   http.Header
+	trailers  http.Header
 	body      []byte
 	streamed  bool
 	err       error
@@ -58,23 +60,36 @@ type serveContext struct {
 	firstByteRec  *stats.FirstByteRecorder
 	relayUserID   string
 	relayAPIKeyID string
-	targetHost    string // 原始 host —— 路由只改 routeOutcome.targetHost,不改这个
-	targetPath    string // 原始 path —— 同上
-	bodyBytes     []byte
-	rawBodyBytes  []byte // 入站原始字节(含 gzip 原文), 未改写时零拷贝直通
-	plainBaseline []byte // 解压后的初始明文快照, 用于精确判定是否发生过载荷改写
-	inboundGzip   bool   // 入站请求是否携带 Content-Encoding: gzip
-	currentModel  string
-	logPrefix     string
-	rawSessionKey string
-	sessionKey    string
-	maxBodyBytes  int64 // 非流式读取上限(io.LimitReader)
+	targetHost       string // 原始 host —— 路由只改 routeOutcome.targetHost,不改这个
+	targetPath       string // 原始 path —— 同上
+	bodyBytes        []byte
+	rawPreAnchorBody []byte // ServeHTTP 锚点重写前的原始明文请求体, 供切号触发重压缩时保持锚点前缀对齐
+	rawBodyBytes     []byte // 入站原始字节(含 gzip 原文), 未改写时零拷贝直通
+	plainBaseline    []byte // 解压后的初始明文快照, 用于精确判定是否发生过载荷改写
+	inboundGzip      bool   // 入站请求是否携带 Content-Encoding: gzip
+	inboundUA        string // 入站客户端 User-Agent, 供切号触发压缩对齐上游指纹
+	currentModel     string
+	logPrefix        string
+	rawSessionKey    string
+	sessionKey       string
+	maxBodyBytes     int64 // 非流式读取上限(io.LimitReader)
+
+	// 切号后阈值压缩状态: 记录上一次已路由/绑定的账号与本请求摘要状态
+	lastRoutedAccountID string
+	freshlySummarized   bool
+	relayCompacted      bool
 
 	// retry-loop 写入,logRequestToTracker 读
 	currentAttemptIndex int
 
 	// retry-loop 写入,routing/retry-loop 读: 单次请求内已切出的失败账号 ID 集合
 	excludedAccountIDs map[string]bool
+
+	// classify 写入,retry-loop 读: 403 VALIDATION_REQUIRED 解析出的人机验证链接
+	lastValidationURL string
+
+	// classify/forward 写入,retry-loop 写回 HTTP/2 gRPC Trailers
+	respTrailers http.Header
 
 	// routing 写入(poolAccount.Email),logRequestToTracker 内兜底 "直连"
 	allocatedAccount string
@@ -227,4 +242,46 @@ func (sc *serveContext) hasAlternativeAccount(channel, currentAccID string) bool
 func (sc *serveContext) hasAnyNonExcludedAccount(channel string) bool {
 	available, _ := sc.selectCandidatePoolAccounts(channel)
 	return len(available) > 0
+}
+
+// maybeCompactAfterAccountSwitch 在选号/切号确定新目标账号后判定是否触发上下文压缩：
+// 仅当发生跨账号切换、且本请求尚未执行过摘要或 18444 中继压缩时，
+// 按 MinContextTokens 压缩阈值校验并在达标时执行压缩。
+func (sc *serveContext) maybeCompactAfterAccountSwitch(poolChannel string, picked *account.Account) {
+	if sc == nil || sc.h == nil || picked == nil {
+		return
+	}
+	prevID := sc.lastRoutedAccountID
+	sc.lastRoutedAccountID = picked.ID
+	if prevID == "" || picked.ID == prevID {
+		return
+	}
+	if sc.freshlySummarized || sc.relayCompacted {
+		return
+	}
+	ic := sc.h.ensureIdleCompactor()
+	if ic == nil {
+		return
+	}
+	sourceBody := sc.rawPreAnchorBody
+	if len(sourceBody) == 0 {
+		sourceBody = sc.bodyBytes
+	}
+	if len(sourceBody) == 0 {
+		return
+	}
+	meta := IdleCompactRequestMeta{
+		TargetHost:         sc.targetHost,
+		InboundUserAgent:   sc.inboundUA,
+		AccountSwitching:   true,
+		Channel:            poolChannel,
+		PreferredAccountID: picked.ID,
+		ExcludedAccountIDs: sc.excludedAccountIDs,
+	}
+	if newBytes, compacted, summarized := ic.ProcessRequestDetailed(sc.r.Context(), sc.sessionKey, sc.currentModel, sourceBody, sc.targetPath, meta); compacted && len(newBytes) > 0 {
+		sc.bodyBytes = newBytes
+		if summarized {
+			sc.freshlySummarized = true
+		}
+	}
 }

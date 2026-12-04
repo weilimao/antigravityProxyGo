@@ -10,13 +10,13 @@ import (
 
 const (
 	// DefaultAntigravityCliVersion 是 Antigravity 号池全局 Hub/客户端版本号的默认值,
-	// 用于发往 Google 上游的 User-Agent 身份头 (如 antigravity/hub/2.37.0 (aidev_client; os_type=windows; arch=amd64; cl=1033035865))。
+	// 用于发往 Google 上游的 User-Agent 身份头 (如 antigravity/hub/2.38.0 (aidev_client; os_type=windows; arch=amd64; cl=1035709027))。
 	// 用户可在 Antigravity 官方账号控制区配置覆盖，或由抓包请求动态自动学习。
-	DefaultAntigravityCliVersion = "2.37.0"
+	DefaultAntigravityCliVersion = "2.38.0"
 
 	// DefaultAntigravityBuildCL 是官方 Antigravity Desktop (language_server.exe --stamp) 内置的构建 Changelist 编号。
 	// 官方 codeassistclient.UserAgent 恒在括号末尾附加 "; cl=<BuildChangelist>"。
-	DefaultAntigravityBuildCL = "1033035865"
+	DefaultAntigravityBuildCL = "1035709027"
 )
 
 // CompareVersion 比较两个形如 "x.y.z" 的语义化版本字符串。

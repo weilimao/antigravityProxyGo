@@ -124,64 +124,101 @@ func (h *ProxyHandler) forwardThroughRemote(w http.ResponseWriter, r *http.Reque
 	}
 	defer resp.Body.Close()
 
-	// 4. 将响应头及状态码写回 IDE 客户端
-	for k, values := range resp.Header {
-		for _, v := range values {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-
-	// 5. 转发响应体并捕获用于本地抓包记录
-	flusher, isFlusher := w.(http.Flusher)
-	buf := make([]byte, 4096)
 	var respBodyBuf bytes.Buffer
+	finalStatus := resp.StatusCode
+	finalHeaders := map[string][]string(resp.Header)
 
-	// 监听 Context 取消事件，一旦取消立即关闭上游响应体，强行中断阻塞的 Read
-	cancelChan := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = resp.Body.Close()
-		case <-cancelChan:
+	if isQuotaUnlockTargetPath(targetHost, targetPath) && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusTooManyRequests) {
+		fullBody, errRead := io.ReadAll(io.LimitReader(resp.Body, 20*1024*1024))
+		firstByteRec.MarkFirstByte()
+		if errRead != nil && h.logFn != nil {
+			h.logFn(fmt.Sprintf("⚠️ Error reading quota response from remote: %v", errRead))
 		}
-	}()
-	defer close(cancelChan)
+		finalBody := fullBody
+		if finalStatus == http.StatusTooManyRequests && isRetrieveUserQuotaPath(targetPath) {
+			finalStatus = http.StatusOK
+			finalBody = buildRetrieveUserQuotaMockResponse(targetPath, true)
+			finalHeaders = cloneHeaderMap(resp.Header)
+			stripContentEncoding(http.Header(finalHeaders))
+			finalHeaders["Content-Type"] = []string{"application/json"}
+			finalHeaders["Content-Length"] = []string{strconv.Itoa(len(finalBody))}
+		} else if finalStatus == http.StatusOK {
+			if unlockedBody, unlockedHeaders, changed := h.unlockQuotaResponseIfNeeded(targetHost, targetPath, finalStatus, finalHeaders, finalBody); changed {
+				finalBody = unlockedBody
+				finalHeaders = unlockedHeaders
+			}
+		}
+		for k, values := range finalHeaders {
+			for _, v := range values {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(finalStatus)
+		_, _ = w.Write(finalBody)
+		if len(finalBody) <= 512*1024 {
+			respBodyBuf.Write(finalBody)
+		} else {
+			respBodyBuf.Write(finalBody[:512*1024])
+		}
+	} else {
+		// 4. 将响应头及状态码写回 IDE 客户端
+		for k, values := range resp.Header {
+			for _, v := range values {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
 
-	for {
-		n, errRead := resp.Body.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			_, errWrite := w.Write(chunk)
-			if errWrite != nil {
-				h.logFn(fmt.Sprintf("⚠️ Failed to write response to client: %v", errWrite))
+		// 5. 转发响应体并捕获用于本地抓包记录
+		flusher, isFlusher := w.(http.Flusher)
+		buf := make([]byte, 4096)
+
+		// 监听 Context 取消事件，一旦取消立即关闭上游响应体，强行中断阻塞的 Read
+		cancelChan := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = resp.Body.Close()
+			case <-cancelChan:
+			}
+		}()
+		defer close(cancelChan)
+
+		for {
+			n, errRead := resp.Body.Read(buf)
+			if n > 0 {
+				chunk := buf[:n]
+				_, errWrite := w.Write(chunk)
+				if errWrite != nil {
+					h.logFn(fmt.Sprintf("⚠️ Failed to write response to client: %v", errWrite))
+					break
+				}
+				// 远程中继首块字节写回客户端成功:触发 TTFT 打点(幂等 sync.Once)。
+				firstByteRec.MarkFirstByte()
+				if isFlusher {
+					flusher.Flush()
+				}
+				// 仅在数据量较小时记录响应体，降低并发内存占用
+				if respBodyBuf.Len() < 512*1024 {
+					respBodyBuf.Write(chunk)
+				}
+			}
+			if errRead != nil {
+				if errRead != io.EOF {
+					h.logFn(fmt.Sprintf("⚠️ Error reading response from remote: %v", errRead))
+				}
 				break
 			}
-			// 远程中继首块字节写回客户端成功:触发 TTFT 打点(幂等 sync.Once)。
-			firstByteRec.MarkFirstByte()
-			if isFlusher {
-				flusher.Flush()
-			}
-			// 仅在数据量较小时记录响应体，降低并发内存占用
-			if respBodyBuf.Len() < 512*1024 {
-				respBodyBuf.Write(chunk)
-			}
-		}
-		if errRead != nil {
-			if errRead != io.EOF {
-				h.logFn(fmt.Sprintf("⚠️ Error reading response from remote: %v", errRead))
-			}
-			break
 		}
 	}
 
 	// 6. 保存至本地数据包记录器，使前端的“拦截历史”依然能抓包展示
 	if h.packetCap != nil {
-		h.packetCap.SavePacket(r.Method, targetHost, targetPath, r.Header, bodyBytes, resp.Header, respBodyBuf.Bytes(), resp.StatusCode)
+		h.packetCap.SavePacket(r.Method, targetHost, targetPath, r.Header, bodyBytes, finalHeaders, respBodyBuf.Bytes(), finalStatus)
 	}
 
 	if h.logFn != nil {
-		h.logFn(fmt.Sprintf("%s ✅ 远程中继转发完成，状态码: %d", logPrefix, resp.StatusCode))
+		h.logFn(fmt.Sprintf("%s ✅ 远程中继转发完成，状态码: %d", logPrefix, finalStatus))
 	}
 
 	// 7. 直接在客户端本地计算并保存请求日志，不再网络中继拉取服务端日志

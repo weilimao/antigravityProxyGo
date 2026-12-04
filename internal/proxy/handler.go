@@ -344,6 +344,12 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	authHeader := r.Header.Get("Authorization")
 	isGoogleAuth := isGoogleOAuthToken(authHeader)
 
+	if (isRelayConnected || hasLocalAccounts) && isAICodeHost(targetHost) {
+		if h.handleAICodeGuard(w, r, targetHost, targetPath, isGoogleAuth) {
+			return
+		}
+	}
+
 	if (isRelayConnected || hasLocalAccounts) && strings.Contains(targetPath, "v1internal") {
 		if h.handleV1InternalPeripheralGuard(w, targetPath, isGoogleAuth) {
 			return
@@ -585,7 +591,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 形成 "acc:codex:UUID" / "prj:codex:UUID" 的稳定粘性键。
 
 	// 根据负载均衡通道类型，将项目负载均衡会话与账号负载均衡会话区分开，防止因账号池不同而交替覆盖会话绑定
-	isPoolReq := isRealModelRequest(targetPath) || isAgentRequest(targetPath) || targetHost == "aiplatform.googleapis.com"
+	isPoolReq := shouldRouteRequestThroughPool(targetHost, targetPath, isGRPCRequest(r), isGoogleAuth)
 	poolChannel := "antigravity"
 	if isPoolReq {
 		poolChannel = h.getGoogleChannel()
@@ -611,21 +617,30 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 代理侧会话不活跃超时自动压缩（默认关闭；优先在 18444 二次压缩前执行并阻止双重压缩）
+	preAnchorBody := bodyBytes
+	prevBoundAccountID := ""
+	if h.sessionRouter != nil {
+		prevBoundAccountID = h.sessionRouter.GetBoundAccountID(sessionKey)
+	}
 	idleCompacted := false
+	freshlySummarized := false
 	if ic := h.ensureIdleCompactor(); ic != nil && len(bodyBytes) > 0 {
 		compactMeta := IdleCompactRequestMeta{
 			TargetHost:       targetHost,
 			InboundUserAgent: inboundUA,
+			Channel:          poolChannel,
 		}
-		if newBytes, compacted := ic.ProcessRequest(r.Context(), sessionKey, currentModel, bodyBytes, targetPath, compactMeta); compacted && len(newBytes) > 0 {
+		if newBytes, compacted, summarized := ic.ProcessRequestDetailed(r.Context(), sessionKey, currentModel, bodyBytes, targetPath, compactMeta); compacted && len(newBytes) > 0 {
 			bodyBytes = newBytes
 			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 			r.ContentLength = int64(len(bodyBytes))
 			idleCompacted = true
+			freshlySummarized = summarized
 		}
 	}
 
 	// 代理侧主动会话优化与压缩核心 (仅针对 18444 第三方平台调用打到 18443 时生效，原生 Antigravity 客户端保持原始请求体透传)
+	relayCompacted := false
 	if !idleCompacted && relayUserID != "" && h.SettingsMgr != nil && len(bodyBytes) > 0 && strings.Contains(strings.ToLower(targetPath), "generatecontent") {
 		if h.logFn != nil {
 			h.logFn(fmt.Sprintf("🔍 [18443 劫持诊断] 收到模型请求 | sessionKey: %s | targetPath: %s", sessionKey, targetPath))
@@ -705,6 +720,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 				if len(newBytes) > 0 {
 					bodyBytes = newBytes
+					relayCompacted = true
 					if currentModel != optimizedModel {
 						targetPath = strings.Replace(targetPath, "/models/"+currentModel, "/models/"+optimizedModel, 1)
 						r.URL.Path = strings.Replace(r.URL.Path, "/models/"+currentModel, "/models/"+optimizedModel, 1)
@@ -727,24 +743,29 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// ---- serveContext 装配:把 setup 计算出的请求元数据提升为 sc 字段 ----
 	// (原 L547-L552 的 var{...} 闭包捕获块改为结构体字段,供 route/forward/classify/retry 跨阶段共享)
 	sc := &serveContext{
-		h:             h,
-		w:             w,
-		r:             r,
-		startTime:     startTime,
-		firstByteRec:  stats.NewFirstByteRecorder(startTime),
-		relayUserID:   relayUserID,
-		relayAPIKeyID: relayAPIKeyID,
-		targetHost:    targetHost,
-		targetPath:    targetPath,
-		bodyBytes:     bodyBytes,
-		rawBodyBytes:  rawBodyBytes,
-		plainBaseline: plainBaseline,
-		inboundGzip:   inboundGzip,
-		currentModel:  currentModel,
-		logPrefix:     logPrefix,
-		rawSessionKey: rawSessionKey,
-		sessionKey:    sessionKey,
-		maxBodyBytes:  maxBodyBytes,
+		h:                   h,
+		w:                   w,
+		r:                   r,
+		startTime:           startTime,
+		firstByteRec:        stats.NewFirstByteRecorder(startTime),
+		relayUserID:         relayUserID,
+		relayAPIKeyID:       relayAPIKeyID,
+		targetHost:          targetHost,
+		targetPath:          targetPath,
+		bodyBytes:           bodyBytes,
+		rawPreAnchorBody:    preAnchorBody,
+		rawBodyBytes:        rawBodyBytes,
+		plainBaseline:       plainBaseline,
+		inboundGzip:         inboundGzip,
+		inboundUA:           inboundUA,
+		currentModel:        currentModel,
+		logPrefix:           logPrefix,
+		rawSessionKey:       rawSessionKey,
+		sessionKey:          sessionKey,
+		maxBodyBytes:        maxBodyBytes,
+		lastRoutedAccountID: prevBoundAccountID,
+		freshlySummarized:   freshlySummarized,
+		relayCompacted:      relayCompacted,
 	}
 	// headersSent / allocatedAccount / inTokens / outTokens / cachedTokens / logged /
 	// currentAttemptIndex 零值初始化,在 forward/classify/retry 阶段原地读写。

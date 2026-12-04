@@ -172,7 +172,7 @@ func (ic *IdleCompactor) lockForSession(sessionKey string) *sync.Mutex {
 	return mu
 }
 
-// ProcessRequest 判断当前请求是否满足「开关开启 + 上下文门槛 + 不活跃超时」或「已有锚点复用」，
+// ProcessRequest 判断当前请求是否满足「开关开启 + 上下文门槛 + 不活跃超时/切号」或「已有锚点复用」，
 // 满足时返回压缩/重写后的请求体及 true；其余情况零改动原样返回 (bodyBytes, false)。
 func (ic *IdleCompactor) ProcessRequest(
 	ctx context.Context,
@@ -182,8 +182,21 @@ func (ic *IdleCompactor) ProcessRequest(
 	targetPath string,
 	metas ...IdleCompactRequestMeta,
 ) ([]byte, bool) {
+	out, compacted, _ := ic.ProcessRequestDetailed(ctx, sessionKey, currentModel, bodyBytes, targetPath, metas...)
+	return out, compacted
+}
+
+// ProcessRequestDetailed 与 ProcessRequest 等价，额外返回 summarized 以区分「本轮新生成摘要」与「仅复用既有锚点」。
+func (ic *IdleCompactor) ProcessRequestDetailed(
+	ctx context.Context,
+	sessionKey string,
+	currentModel string,
+	bodyBytes []byte,
+	targetPath string,
+	metas ...IdleCompactRequestMeta,
+) ([]byte, bool, bool) {
 	if ic == nil || len(bodyBytes) == 0 {
-		return bodyBytes, false
+		return bodyBytes, false, false
 	}
 
 	var meta IdleCompactRequestMeta
@@ -199,24 +212,24 @@ func (ic *IdleCompactor) ProcessRequest(
 	ic.mu.Unlock()
 
 	if cfgMgr == nil {
-		return bodyBytes, false
+		return bodyBytes, false, false
 	}
 	cfg := cfgMgr.GetIdleCompactConfig()
 	if !cfg.Enabled {
-		return bodyBytes, false
+		return bodyBytes, false, false
 	}
 
 	// 仅针对真实模型生成请求且有明确主会话后缀的请求生效，严禁拦截伴生请求（checkpoint/agent_monitoring/tab 等）
 	if !isRealModelRequest(targetPath) || !session.HasSubSessionSuffix(sessionKey) {
-		return bodyBytes, false
+		return bodyBytes, false, false
 	}
 	if session.IsCompanionRequestPayload(bodyBytes) {
-		return bodyBytes, false
+		return bodyBytes, false, false
 	}
 
 	env, ok := parseContentsEnvelope(bodyBytes)
 	if !ok || len(env.contents) < 4 {
-		return bodyBytes, false
+		return bodyBytes, false, false
 	}
 	meta = enrichIdleCompactRequestMeta(meta, env)
 
@@ -257,24 +270,25 @@ func (ic *IdleCompactor) ProcessRequest(
 					isIdleTimedOut = true
 				}
 			}
-			bypassIdle := !hasBinding && !isIdleTimedOut
+			bypassIdle := (!hasBinding || meta.AccountSwitching) && !isIdleTimedOut
 
-			if !(contextTokens >= cfg.MinContextTokens && (!hasBinding || isIdleTimedOut)) {
+			if !(contextTokens >= cfg.MinContextTokens && (!hasBinding || isIdleTimedOut || meta.AccountSwitching)) {
 				if outBytes, err := env.marshalWithContents(effectiveContents); err == nil {
 					ic.touchAnchor(sessionKey, nowMS)
 					ic.logf("⚡ [超时自动压缩] 会话 %s 命中摘要锚点复用（原始 %d 条 → 有效 %d 条，约 %d tokens）",
 						sessionKey, len(env.contents), len(effectiveContents), effTokens)
-					return outBytes, true
+					return outBytes, true, false
 				}
-				return bodyBytes, false
+				return bodyBytes, false, false
 			}
 
-			// 二次超时或会话绑定已失效且新增长度后再次超门槛：基于 effectiveContents 执行新一轮重压缩
-			return ic.compactAndSaveAnchor(
+			// 二次超时、会话绑定已失效或发生跨账号切换且仍满足压缩门槛：基于 effectiveContents 执行新一轮重压缩
+			outBytes, okCompact := ic.compactAndSaveAnchor(
 				ctx, env, sessionKey, currentModel, cfg, caller, meta,
 				effectiveContents, len(anchor.PrefixContents), anchor.PrefixCount,
 				effTokens, idleDurationMS, bypassIdle, nowMS, bodyBytes,
 			)
+			return outBytes, okCompact, okCompact
 		}
 
 		// 前缀不匹配（客户端执行了原生 /compact、编辑历史或回溯分支），清理失效锚点后按新请求重算
@@ -282,7 +296,7 @@ func (ic *IdleCompactor) ProcessRequest(
 		ic.logf("🧹 [超时自动压缩] 会话 %s 历史前缀已变更（如原生压缩或编辑回溯），已自动清理旧代理锚点", sessionKey)
 	}
 
-	// ── 分支 2：无有效锚点，按「先上下文门槛 → 再绑定存在性/不活跃时间阈值」依次校验 ──
+	// ── 分支 2：无有效锚点，按「先上下文门槛 → 再绑定存在性/切号/不活跃时间阈值」依次校验 ──
 	liveEstTokens := estimateEnvelopeTokensWithContents(env, env.contents)
 	contextTokens := liveEstTokens
 	if hasActivity && activity.LastInTokens > contextTokens {
@@ -293,36 +307,36 @@ func (ic *IdleCompactor) ProcessRequest(
 		}
 	}
 	if contextTokens < cfg.MinContextTokens {
-		return bodyBytes, false
+		return bodyBytes, false, false
 	}
 
 	var idleDurationMS int64
 	bypassIdle := false
-	if !hasBinding {
-		// 会话绑定关系中已不存在（如历史老会话、超过 30m 粘性淘汰、代理重启未载入或手动解绑/清空），
-		// 说明云端缓存大概率失效或即将新分配账号，跳过时间阈值直接按上下文触发压缩。
+	if !hasBinding || meta.AccountSwitching {
+		// 会话绑定已不存在，或已发生跨账号切换（新号无云端缓存）：跳过闲置时间阈值直接按上下文门槛触发压缩。
 		bypassIdle = true
 		if hasActivity {
 			idleDurationMS = nowMS - activity.LastActiveMS
-			if idleDurationMS >= thresholdMS {
+			if !meta.AccountSwitching && idleDurationMS >= thresholdMS {
 				bypassIdle = false
 			}
 		}
 	} else if hasActivity {
 		idleDurationMS = nowMS - activity.LastActiveMS
 		if idleDurationMS < thresholdMS {
-			return bodyBytes, false
+			return bodyBytes, false, false
 		}
 	} else {
 		// 绑定存在但找不到近期活跃记录（如重启后活动记录缺失但历史已长）：按超时触发
 		idleDurationMS = thresholdMS
 	}
 
-	return ic.compactAndSaveAnchor(
+	outBytes, okCompact := ic.compactAndSaveAnchor(
 		ctx, env, sessionKey, currentModel, cfg, caller, meta,
 		env.contents, 0, 0,
 		contextTokens, idleDurationMS, bypassIdle, nowMS, bodyBytes,
 	)
+	return outBytes, okCompact, okCompact
 }
 
 func (ic *IdleCompactor) compactAndSaveAnchor(
@@ -367,7 +381,10 @@ func (ic *IdleCompactor) compactAndSaveAnchor(
 		return originalBody, false
 	}
 
-	if bypassIdle {
+	if meta.AccountSwitching {
+		ic.logf("🗜️ [切号自动压缩] 会话 %s 触发压缩（上下文≈%d tokens >= %d，账号切换跳过时间阈值），正在调用 %s 生成 7 章节摘要...",
+			sessionKey, contextTokens, cfg.MinContextTokens, summaryModel)
+	} else if bypassIdle {
 		ic.logf("🗜️ [超时自动压缩] 会话 %s 触发压缩（上下文≈%d tokens >= %d，未命中活跃会话绑定，跳过时间阈值），正在调用 %s 生成 7 章节摘要...",
 			sessionKey, contextTokens, cfg.MinContextTokens, summaryModel)
 	} else {

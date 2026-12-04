@@ -22,6 +22,10 @@ type IdleCompactRequestMeta struct {
 	RawTopUserAgent       string
 	RawEnabledCreditTypes []string
 	RawSystemInstruction  json.RawMessage
+	AccountSwitching      bool
+	Channel               string
+	PreferredAccountID    string
+	ExcludedAccountIDs    map[string]bool
 }
 
 func enrichIdleCompactRequestMeta(meta IdleCompactRequestMeta, env *contentsEnvelope) IdleCompactRequestMeta {
@@ -79,18 +83,21 @@ func (ic *IdleCompactor) defaultSummaryCallerWithMeta(
 		return "", "", errors.New("account manager is nil")
 	}
 
-	channel := ic.accountMgr.GetActiveChannel()
+	channel := strings.TrimSpace(meta.Channel)
+	if channel != "project" && channel != "antigravity" {
+		channel = ic.accountMgr.GetActiveChannel()
+	}
 	if channel != "project" && channel != "antigravity" {
 		channel = "antigravity"
 	}
 
 	effectiveModel := strings.TrimSpace(summaryModel)
-	available, effectiveModel := ic.pickAvailableAccountsWithFallback(channel, effectiveModel, currentModel)
+	available, effectiveModel := ic.pickAvailableAccountsWithFallback(channel, effectiveModel, currentModel, meta.ExcludedAccountIDs)
 	if len(available) == 0 {
 		return "", effectiveModel, fmt.Errorf("no available account for summary model %s", effectiveModel)
 	}
 
-	acc := ic.pickAlignedSummaryAccount(channel, sessionKey, currentModel, effectiveModel, available)
+	acc := ic.pickAlignedSummaryAccount(channel, sessionKey, currentModel, effectiveModel, available, meta.PreferredAccountID)
 	if acc == nil {
 		return "", effectiveModel, errors.New("failed to pick account for compaction summary")
 	}
@@ -169,13 +176,26 @@ func poolAllProbedRejectModel(accounts []*account.Account, model string) bool {
 	return anyKnown
 }
 
-func (ic *IdleCompactor) pickAvailableAccountsWithFallback(channel, summaryModel, currentModel string) ([]*account.Account, string) {
+func filterIdleCompactExcluded(accounts []*account.Account, excluded map[string]bool) []*account.Account {
+	if len(excluded) == 0 || len(accounts) == 0 {
+		return accounts
+	}
+	out := make([]*account.Account, 0, len(accounts))
+	for _, a := range accounts {
+		if a != nil && !excluded[a.ID] {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (ic *IdleCompactor) pickAvailableAccountsWithFallback(channel, summaryModel, currentModel string, excluded map[string]bool) ([]*account.Account, string) {
 	effective := strings.TrimSpace(summaryModel)
-	available := ic.accountMgr.GetAvailableAccountsForChannel(channel, effective)
+	available := filterIdleCompactExcluded(ic.accountMgr.GetAvailableAccountsForChannel(channel, effective), excluded)
 	if len(available) == 0 || poolAllProbedRejectModel(available, effective) {
 		fallbackModel := strings.TrimSpace(currentModel)
 		if fallbackModel != "" && fallbackModel != "unknown" && fallbackModel != "antigravity-core" && !strings.EqualFold(fallbackModel, effective) {
-			if mainAvail := ic.accountMgr.GetAvailableAccountsForChannel(channel, fallbackModel); len(mainAvail) > 0 {
+			if mainAvail := filterIdleCompactExcluded(ic.accountMgr.GetAvailableAccountsForChannel(channel, fallbackModel), excluded); len(mainAvail) > 0 {
 				ic.logf("⚠️ [超时自动压缩] 号池无可用账号支持摘要模型 %s，已自动回退当前对话主模型 %s", effective, fallbackModel)
 				effective = fallbackModel
 				available = mainAvail
@@ -203,9 +223,17 @@ func (ic *IdleCompactor) isChannelPoolEnabled(channel string) bool {
 func (ic *IdleCompactor) pickAlignedSummaryAccount(
 	channel, sessionKey, currentModel, summaryModel string,
 	available []*account.Account,
+	preferredAccountID string,
 ) *account.Account {
 	if len(available) == 0 {
 		return nil
+	}
+	if preferredAccountID != "" {
+		for _, a := range available {
+			if a != nil && a.ID == preferredAccountID {
+				return a
+			}
+		}
 	}
 	if ic.sessionRouter != nil {
 		if sticky := ic.sessionRouter.FindStickyAccount(sessionKey, available); sticky != nil {

@@ -1,0 +1,251 @@
+package proxy
+
+import (
+	"antigravity-proxy/internal/account"
+	"antigravity-proxy/internal/netutil"
+	"antigravity-proxy/internal/pricing"
+	"antigravity-proxy/internal/session"
+	"antigravity-proxy/internal/stats"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/net/http2"
+)
+
+func TestAICodeGuard_GuestBlocksTelemetryAndUserSettings(t *testing.T) {
+	var upstreamHits int32
+	rt := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&upstreamHits, 1)
+		return &http.Response{StatusCode: 500, Body: io.NopCloser(strings.NewReader("unexpected upstream call"))}, nil
+	})
+
+	h, accMgr, _ := newTestProxyHandler(t, rt)
+	accMgr.AddAccount(&account.Account{ID: "pool-1", Email: "p1@gmail.com", Provider: "antigravity", AccessToken: "ya29.pool", Enabled: true})
+
+	// 1. Shadow UserSettings HTTP JSON -> 本地 200 {} 消化
+	reqSettings := httptest.NewRequest("POST", "https://aicode.googleapis.com/v1/usersettingsservice:setUserSettings", bytes.NewBufferString(`{}`))
+	reqSettings.Header.Set("Content-Type", "application/json")
+	reqSettings.Header.Set("Authorization", "Bearer ya29.real-or-guest")
+	recSettings := httptest.NewRecorder()
+	h.ServeHTTP(recSettings, reqSettings)
+	if recSettings.Code != 200 || strings.TrimSpace(recSettings.Body.String()) != "{}" {
+		t.Fatalf("expected silent 200 {} for usersettingsservice, got %d %q", recSettings.Code, recSettings.Body.String())
+	}
+
+	// 2. 免登占位 Token fetchUserInfo -> 本地 Mock
+	reqUser := httptest.NewRequest("POST", "https://aicode.googleapis.com/v1internal:fetchUserInfo", bytes.NewBufferString(`{}`))
+	reqUser.Header.Set("Content-Type", "application/json")
+	reqUser.Header.Set("Authorization", "Bearer mock-guest-token")
+	recUser := httptest.NewRecorder()
+	h.ServeHTTP(recUser, reqUser)
+	if recUser.Code != 200 || !strings.Contains(recUser.Body.String(), "remoteControlEnabled") {
+		t.Fatalf("expected mock userinfo in guest mode, got %d %q", recUser.Code, recUser.Body.String())
+	}
+
+	// 3. 免登占位 Token gRPC FetchConfig -> 本地 gRPC UNAUTHENTICATED (16) 且写入 Trailer
+	reqGRPC := httptest.NewRequest("POST", "https://aicode.googleapis.com/google.gca.aicode.v1main.ManagementService/FetchConfig", bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	reqGRPC.Header.Set("Content-Type", "application/grpc")
+	reqGRPC.Header.Set("Authorization", "Bearer mock-guest-token")
+	recGRPC := httptest.NewRecorder()
+	h.ServeHTTP(recGRPC, reqGRPC)
+	if recGRPC.Code != 200 || recGRPC.Result().Header.Get("Content-Type") != "application/grpc" {
+		t.Fatalf("expected gRPC 200 response, got %d %q", recGRPC.Code, recGRPC.Result().Header.Get("Content-Type"))
+	}
+	if gotStatus := recGRPC.Header().Get("Grpc-Status"); gotStatus != "16" {
+		t.Fatalf("expected Grpc-Status=16 for guest gRPC block, got %q", gotStatus)
+	}
+
+	if hits := atomic.LoadInt32(&upstreamHits); hits != 0 {
+		t.Fatalf("expected 0 upstream hits for blocked AICode endpoints, got %d", hits)
+	}
+}
+
+func TestAICodeGuard_RotatesTrackingHeadersOnFailover(t *testing.T) {
+	var mu sync.Mutex
+	type seenReq struct {
+		auth, reqID, promptID, trajID string
+	}
+	var seen []seenReq
+
+	rt := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		idx := len(seen)
+		seen = append(seen, seenReq{
+			auth:     req.Header.Get("Authorization"),
+			reqID:    req.Header.Get("X-Aicode-Request-Id"),
+			promptID: req.Header.Get("X-Aicode-Prompt-Id"),
+			trajID:   req.Header.Get("X-Aicode-Trajectory-Id"),
+		})
+		mu.Unlock()
+
+		if idx == 0 {
+			return &http.Response{
+				StatusCode: 403,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":403,"message":"TOS_VIOLATION_CONTACT_SUPPORT"}}`)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"candidates":[]}`)),
+		}, nil
+	})
+
+	h, accMgr, _ := newTestProxyHandler(t, rt)
+	accMgr.AddAccount(&account.Account{ID: "ai-1", Email: "ai1@gmail.com", Provider: "antigravity", AccessToken: "ya29.ai-1", Enabled: true})
+	accMgr.AddAccount(&account.Account{ID: "ai-2", Email: "ai2@gmail.com", Provider: "antigravity", AccessToken: "ya29.ai-2", Enabled: true})
+
+	req := httptest.NewRequest("POST", "https://aicode.googleapis.com/v1main/aicode_content:generateContent", bytes.NewBufferString(`{"model":"gemini-3.5-flash","request":{"contents":[]}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer ya29.local-client")
+	req.Header.Set("X-Aicode-Request-Id", "orig-req-id")
+	req.Header.Set("X-Aicode-Prompt-Id", "orig-prompt-id")
+	req.Header.Set("X-Aicode-Trajectory-Id", "orig-traj-id")
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req.WithContext(context.Background()))
+	if rec.Code != 200 {
+		t.Fatalf("expected AICode HTTP inference failover 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("expected 2 attempts across failover, got %d", len(seen))
+	}
+	if seen[0].auth == seen[1].auth {
+		t.Fatalf("expected pool failover to switch Authorization token, stayed %q", seen[0].auth)
+	}
+	if seen[1].reqID == "orig-req-id" || seen[1].promptID == "orig-prompt-id" || seen[1].trajID == "orig-traj-id" {
+		t.Fatalf("expected X-Aicode-* headers rotated on retry, got %+v", seen[1])
+	}
+}
+
+func TestAICodeGuard_HTTP2GRPCMITMRoundTrip(t *testing.T) {
+	if !isMITMTargetHost("aicode.googleapis.com") || isMITMTargetHost("businessaicode.googleapis.com") {
+		t.Fatalf("unexpected MITM host classification for AICode domains")
+	}
+
+	// 验证 proxy_h2_mitm ALPN 分发：对 aicode.googleapis.com 返回含 h2 的 NextProtos，对 CloudCode 保持不变
+	dataDir := t.TempDir()
+	cm := NewCertManager()
+	caCertPath := filepath.Join(dataDir, "certs", "certs", "ca.pem")
+	caKeyPath := filepath.Join(dataDir, "certs", "keys", "ca.private.key")
+	if err := cm.Init(caCertPath, caKeyPath); err != nil {
+		t.Fatalf("certMgr init failed: %v", err)
+	}
+	cert, err := cm.GetCertificate("aicode.googleapis.com")
+	if err != nil {
+		t.Fatalf("GetCertificate failed: %v", err)
+	}
+	h2Cfg := buildMITMTLSConfig(cert, "aicode.googleapis.com")
+	if len(h2Cfg.NextProtos) == 0 || h2Cfg.NextProtos[0] != "h2" {
+		t.Fatalf("expected h2 ALPN for aicode.googleapis.com, got %v", h2Cfg.NextProtos)
+	}
+	ccCfg := buildMITMTLSConfig(cert, "daily-cloudcode-pa.googleapis.com")
+	if len(ccCfg.NextProtos) != 0 {
+		t.Fatalf("expected default ALPN for daily-cloudcode-pa.googleapis.com, got %v", ccCfg.NextProtos)
+	}
+
+	// 验证真实 HTTP/2 Server -> ProxyHandler -> 客户端 Trailer 透传闭环
+	accMgr := account.NewManager()
+	accMgr.Init(dataDir)
+	accMgr.SetPoolMode(true)
+	sessionRouter := session.NewRouter()
+	sessionRouter.Init(dataDir)
+	pricingMgr := pricing.NewManager()
+	h := NewProxyHandler(
+		accMgr,
+		sessionRouter,
+		stats.NewTracker(pricingMgr),
+		stats.NewUsageTracker(pricingMgr),
+		stats.NewRetryErrorLogger(),
+		stats.NewPacketCapturer(nil, nil, func() bool { return false }),
+		func(s string) { t.Log(s) },
+		nil, nil, nil, nil,
+		func() int { return 1 },
+		func() int { return 0 },
+		func() int64 { return 10 * 1024 * 1024 },
+		func() int { return 10 },
+		nil, nil,
+	)
+	h.client.Transport = mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": []string{"application/grpc"}},
+			Trailer:    http.Header{"Grpc-Status": []string{"0"}, "Grpc-Message": []string{"ok-from-h2"}},
+			Body:       io.NopCloser(bytes.NewReader([]byte{0, 0, 0, 0, 2, 8, 1})),
+		}, nil
+	})
+	t.Cleanup(netutil.ResetAllAccountTransports)
+
+	// 构造真实 TLS + HTTP/2 测试端，用 serveHTTP2MITMConn 驱动真实 *tls.Conn
+	pe := NewProxyEngine(h, func(s string) { t.Log(s) }, nil)
+	pe.certMgr = cm
+	_ = pe
+	caPEM, err := os.ReadFile(caCertPath)
+	if err != nil {
+		t.Fatalf("read ca.pem failed: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = h2Cfg
+	srv.StartTLS()
+	defer srv.Close()
+
+	tr := &http2.Transport{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    pool,
+			ServerName: "aicode.googleapis.com",
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	targetURL, _ := url.Parse(srv.URL + "/google.gca.aicode.v1main.PredictionService/GenerateContent")
+	req, _ := http.NewRequest("POST", targetURL.String(), bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	req.Host = "aicode.googleapis.com"
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Authorization", "Bearer ya29.native-grpc")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("HTTP/2 gRPC request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read gRPC body failed: %v", err)
+	}
+	if resp.ProtoMajor != 2 {
+		t.Fatalf("expected HTTP/2 response, got HTTP/%d.%d", resp.ProtoMajor, resp.ProtoMinor)
+	}
+	if len(body) != 7 {
+		t.Fatalf("expected 7-byte gRPC frame passthrough, got %d bytes", len(body))
+	}
+	if got := resp.Trailer.Get("Grpc-Status"); got != "0" {
+		t.Fatalf("expected Grpc-Status=0 trailer, got %q (all trailers=%v)", got, resp.Trailer)
+	}
+	if got := resp.Trailer.Get("Grpc-Message"); got != "ok-from-h2" {
+		t.Fatalf("expected Grpc-Message trailer, got %q", got)
+	}
+}

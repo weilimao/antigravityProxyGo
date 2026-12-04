@@ -111,20 +111,20 @@ func TestManager_UpdateAntigravityVersionAndCL(t *testing.T) {
 	}
 
 	// 2. 模拟新版本嗅探触发更新
-	updated = m.UpdateAntigravityVersionAndCL("2.38.0", "1034000999")
+	updated = m.UpdateAntigravityVersionAndCL("2.39.0", "1036000999")
 	if !updated {
 		t.Fatalf("expected true when updating to new version, got false")
 	}
 	if !hookCalled {
 		t.Errorf("hook should be called on update")
 	}
-	if hookedVer != "2.38.0" || hookedCL != "1034000999" {
+	if hookedVer != "2.39.0" || hookedCL != "1036000999" {
 		t.Errorf("hook values mismatch: ver=%s, cl=%s", hookedVer, hookedCL)
 	}
 
 	// 3. 重复调用相同版本应幂等跳过
 	hookCalled = false
-	updatedAgain := m.UpdateAntigravityVersionAndCL("2.38.0", "1034000999")
+	updatedAgain := m.UpdateAntigravityVersionAndCL("2.39.0", "1036000999")
 	if updatedAgain {
 		t.Errorf("duplicate update should return false")
 	}
@@ -138,7 +138,7 @@ func TestManager_UpdateAntigravityVersionAndCL(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			m.UpdateAntigravityVersionAndCL("2.38.0", "1034000999")
+			m.UpdateAntigravityVersionAndCL("2.39.0", "1036000999")
 			_ = m.GetAntigravityUserAgent()
 		}(i)
 	}

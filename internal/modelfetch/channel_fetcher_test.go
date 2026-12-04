@@ -300,6 +300,187 @@ func TestFetchWorkBuddyAvailableModelsDetailed(t *testing.T) {
 	}
 }
 
+func TestFetchWorkBuddyAvailableModelsDetailed_DualEndpointAndFallback(t *testing.T) {
+	t.Run("enterpriseId_routing_and_cli_agent_merge", func(t *testing.T) {
+		var requestedPaths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requestedPaths = append(requestedPaths, r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/v3/config":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"enterpriseId": "ent-998",
+						"models": []map[string]any{
+							{"id": "glm-5v-turbo"},
+							{"id": "deepseek-r1-0528-lkeap"}, // 应过滤
+						},
+					},
+				})
+			case "/console/enterprises/ent-998/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"models": []map[string]any{
+							{"id": "minimax-m4"},
+							{"id": "glm-5.4"},
+							{"id": "codewise-completions"}, // 应过滤
+						},
+						"agents": []map[string]any{
+							{
+								"name":   "cli",
+								"models": []string{"minimax-m4", "cli-exclusive-new"},
+							},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		tmpDir := t.TempDir()
+		mgr := account.NewManager()
+		mgr.Init(tmpDir)
+		domAcc := account.NewWorkBuddyAccount(account.WorkBuddyAccountInput{
+			Label:       "wb@qq.com (国内版)",
+			AccessToken: "dom-token-xyz",
+			BaseURL:     srv.URL,
+		})
+		mgr.AddAccount(domAcc)
+
+		details, err := FetchWorkBuddyAvailableModelsDetailed(mgr)
+		if err != nil {
+			t.Fatalf("FetchWorkBuddyAvailableModelsDetailed 失败: %v", err)
+		}
+
+		if len(requestedPaths) != 2 || requestedPaths[0] != "/v3/config" || requestedPaths[1] != "/console/enterprises/ent-998/models" {
+			t.Fatalf("期望依次请求 /v3/config 与 /console/enterprises/ent-998/models, 实际: %v", requestedPaths)
+		}
+
+		got := make(map[string]bool)
+		for _, m := range details.AllModels {
+			got[m] = true
+		}
+		for _, want := range []string{"minimax-m4", "glm-5.4", "cli-exclusive-new", "glm-5v-turbo", "deepseek-v4.1-flash"} {
+			if !got[want] {
+				t.Errorf("合并结果缺少期望模型 %q, 实际: %v", want, details.AllModels)
+			}
+		}
+		if got["deepseek-r1-0528-lkeap"] || got["codewise-completions"] {
+			t.Errorf("失效内部模型未被过滤: %v", details.AllModels)
+		}
+	})
+
+	t.Run("fallback_when_enterprise_endpoint_404", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v3/config" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"models": []map[string]any{
+							{"id": "v3-only-model"},
+						},
+					},
+				})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		tmpDir := t.TempDir()
+		mgr := account.NewManager()
+		mgr.Init(tmpDir)
+		mgr.AddAccount(account.NewWorkBuddyAccount(account.WorkBuddyAccountInput{
+			Label:       "wb@qq.com (国内版)",
+			AccessToken: "dom-token-xyz",
+			BaseURL:     srv.URL,
+		}))
+
+		details, err := FetchWorkBuddyAvailableModelsDetailed(mgr)
+		if err != nil {
+			t.Fatalf("当 /console/enterprises/personal/models 返回 404 时应降级成功, 实际报错: %v", err)
+		}
+		got := make(map[string]bool)
+		for _, m := range details.AllModels {
+			got[m] = true
+		}
+		if !got["v3-only-model"] {
+			t.Fatalf("降级后缺少 /v3/config 返回的模型 v3-only-model: %v", details.AllModels)
+		}
+	})
+
+	t.Run("fallback_when_v3_config_fails_and_enterprise_personal_succeeds", func(t *testing.T) {
+		var entPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v3/config" {
+				http.Error(w, "upstream error", http.StatusInternalServerError)
+				return
+			}
+			entPath = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"models": []map[string]any{
+						{"id": "minimax-m4"},
+						{"id": "ent-only-model"},
+					},
+				},
+			})
+		}))
+		t.Cleanup(srv.Close)
+
+		tmpDir := t.TempDir()
+		mgr := account.NewManager()
+		mgr.Init(tmpDir)
+		mgr.AddAccount(account.NewWorkBuddyAccount(account.WorkBuddyAccountInput{
+			Label:       "wb@qq.com (国内版)",
+			AccessToken: "dom-token-xyz",
+			BaseURL:     srv.URL,
+		}))
+
+		details, err := FetchWorkBuddyAvailableModelsDetailed(mgr)
+		if err != nil {
+			t.Fatalf("当 /v3/config 失败但 /console/enterprises/personal/models 成功时应正常返回, 实际报错: %v", err)
+		}
+		if entPath != "/console/enterprises/personal/models" {
+			t.Fatalf("期望兜底请求 /console/enterprises/personal/models, 实际: %q", entPath)
+		}
+		got := make(map[string]bool)
+		for _, m := range details.AllModels {
+			got[m] = true
+		}
+		if !got["minimax-m4"] || !got["ent-only-model"] {
+			t.Fatalf("缺少新版接口返回的模型: %v", details.AllModels)
+		}
+	})
+
+	t.Run("error_when_both_endpoints_fail", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "down", http.StatusBadGateway)
+		}))
+		t.Cleanup(srv.Close)
+
+		tmpDir := t.TempDir()
+		mgr := account.NewManager()
+		mgr.Init(tmpDir)
+		mgr.AddAccount(account.NewWorkBuddyAccount(account.WorkBuddyAccountInput{
+			Label:       "wb@qq.com (国内版)",
+			AccessToken: "dom-token-xyz",
+			BaseURL:     srv.URL,
+		}))
+
+		if _, err := FetchWorkBuddyAvailableModelsDetailed(mgr); err == nil {
+			t.Fatalf("期望双端点均失败时返回 error")
+		}
+	})
+}
+
 func TestFetchWorkBuddyAvailableModelsDetailed_LiveIntegration(t *testing.T) {
 	// 如果用户本地生产数据目录存在，执行一次真实的只读端到端验证
 	dataDir := `D:\antigravityProxy\data`
@@ -319,15 +500,14 @@ func TestFetchWorkBuddyAvailableModelsDetailed_LiveIntegration(t *testing.T) {
 	t.Logf("成功获取国内版模型数: %d, 国际版模型数: %d, 全量去重后模型数: %d",
 		len(details.DomModels), len(details.IntlModels), len(details.AllModels))
 
-	hasV41Flash := false
+	got := make(map[string]bool, len(details.AllModels))
 	for _, m := range details.AllModels {
-		if m == "deepseek-v4.1-flash" {
-			hasV41Flash = true
-			break
-		}
+		got[m] = true
 	}
-	if !hasV41Flash {
-		t.Fatalf("关键期望: 获取的模型列表中必须包含 deepseek-v4.1-flash，但未找到！当前模型: %v", details.AllModels)
+	for _, required := range []string{"deepseek-v4.1-flash", "minimax-m4", "glm-5.4"} {
+		if !got[required] {
+			t.Fatalf("关键期望: 获取的模型列表中必须包含 %s，但未找到！当前模型: %v", required, details.AllModels)
+		}
 	}
 
 	// 确认失效模型已被成功剔除

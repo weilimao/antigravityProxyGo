@@ -118,7 +118,7 @@ func (sc *serveContext) forwardForAttempt(attemptIndex int, ro *routeOutcome) fo
 
 	var respBodyBytes []byte
 	var errRead error
-	isStreaming := strings.Contains(ro.targetPath, "streamGenerateContent") || strings.Contains(ro.targetPath, "alt=sse")
+	isStreaming := (strings.Contains(ro.targetPath, "streamGenerateContent") || strings.Contains(ro.targetPath, "alt=sse")) && !isGRPCHeaders(resp.Header) && !isGRPCHeaders(ro.customHeaders)
 
 	if isStreaming && resp.StatusCode == 200 {
 		if !sc.headersSent {
@@ -268,6 +268,7 @@ func (sc *serveContext) forwardForAttempt(attemptIndex int, ro *routeOutcome) fo
 	return forwardOutcome{
 		status:    resp.StatusCode,
 		headers:   resp.Header,
+		trailers:  resp.Trailer,
 		body:      respBodyBytes,
 		streamed:  isStreaming && resp.StatusCode == 200,
 		err:       nil,

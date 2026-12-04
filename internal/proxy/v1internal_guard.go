@@ -60,11 +60,11 @@ func (h *ProxyHandler) handleV1InternalPeripheralGuard(w http.ResponseWriter, ta
 		return true
 	}
 
-	if !isGoogleAuth && strings.Contains(strings.ToLower(targetPath), "retrieveuserquota") {
+	if !isGoogleAuth && isRetrieveUserQuotaPath(targetPath) {
 		if h != nil && h.logFn != nil {
 			h.logFn(fmt.Sprintf("🛡️ [防关联拦截] 本地合成免登录客户端配额响应 (%s)", targetPath))
 		}
-		mockQuota := []byte(`{"groups":[{"displayName":"Gemini Models","buckets":[{"displayName":"Five Hour Limit","remainingFraction":1.0}]}]}`)
+		mockQuota := buildRetrieveUserQuotaMockResponse(targetPath, true)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", strconv.Itoa(len(mockQuota)))
 		w.WriteHeader(http.StatusOK)

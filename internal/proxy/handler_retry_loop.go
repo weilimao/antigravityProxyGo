@@ -57,7 +57,7 @@ func (sc *serveContext) runRetryLoop(w http.ResponseWriter, r *http.Request) {
 		usePoolForRetry := false
 		var retryChannel string
 
-		isPoolReq := isRealModelRequest(sc.targetPath) || isAgentRequest(sc.targetPath) || sc.targetHost == "aiplatform.googleapis.com"
+		isPoolReq := shouldRouteRequestThroughPool(sc.targetHost, sc.targetPath, isGRPCRequest(sc.r), isGoogleOAuthToken(sc.r.Header.Get("Authorization")))
 		if isPoolReq {
 			usePoolForRetry = true
 			retryChannel = sc.h.getGoogleChannel()
@@ -93,14 +93,7 @@ func (sc *serveContext) runRetryLoop(w http.ResponseWriter, r *http.Request) {
 			sc.logRequestToTracker(status, "")
 
 			if !isStreamed {
-				// Write response back to client
-				for k, values := range headers {
-					for _, v := range values {
-						w.Header().Add(k, v)
-					}
-				}
-				w.WriteHeader(status)
-				w.Write(body)
+				writeBufferedResponseWithTrailers(w, status, headers, sc.respTrailers, body)
 			}
 			return
 		}
@@ -116,17 +109,7 @@ func (sc *serveContext) runRetryLoop(w http.ResponseWriter, r *http.Request) {
 			sc.logRequestToTracker(status, errAttempt.Error())
 
 			if !sc.headersSent {
-				for k, values := range headers {
-					for _, v := range values {
-						w.Header().Add(k, v)
-					}
-				}
-				statusCode := status
-				if statusCode <= 0 {
-					statusCode = http.StatusBadGateway
-				}
-				w.WriteHeader(statusCode)
-				w.Write(body)
+				writeBufferedResponseWithTrailers(w, status, headers, sc.respTrailers, body)
 			}
 			return
 		}
@@ -135,24 +118,14 @@ func (sc *serveContext) runRetryLoop(w http.ResponseWriter, r *http.Request) {
 		// 或本次请求是 Google 侧遥测/埋点端点（recordCodeAssistMetrics 等，命中 isIgnoredTelemetry），
 		// 失败时直接退出，不执行切换账号重试 ——
 		// 避免上游瞬时 5xx 被拉成 21 次空转重试，并在耗尽后向客户端伪造 429 配额耗尽（IDE 误判）。
-		isDirectPassthrough := sc.h.accountMgr.GetProjectPoolMode() && !isRealModelRequest(sc.targetPath) && !isAgentRequest(sc.targetPath) && sc.targetHost != "aiplatform.googleapis.com"
+		isDirectPassthrough := sc.h.accountMgr.GetProjectPoolMode() && !shouldRouteRequestThroughPool(sc.targetHost, sc.targetPath, isGRPCRequest(sc.r), isGoogleOAuthToken(sc.r.Header.Get("Authorization")))
 		isTelemetryEndpoint := isIgnoredTelemetry(sc.targetPath)
 		if !sc.h.accountMgr.IsPoolModeForActiveChannel() || isDirectPassthrough || isTelemetryEndpoint {
 			sc.h.logFn(fmt.Sprintf("%s ❌ [直连模式] 尝试失败: %v", sc.logPrefix, errAttempt))
 			sc.logRequestToTracker(status, errAttempt.Error())
 
 			if !sc.headersSent {
-				for k, values := range headers {
-					for _, v := range values {
-						w.Header().Add(k, v)
-					}
-				}
-				statusCode := status
-				if statusCode <= 0 {
-					statusCode = http.StatusBadGateway
-				}
-				w.WriteHeader(statusCode)
-				w.Write(body)
+				writeBufferedResponseWithTrailers(w, status, headers, sc.respTrailers, body)
 			}
 			return
 		}
@@ -166,6 +139,7 @@ func (sc *serveContext) runRetryLoop(w http.ResponseWriter, r *http.Request) {
 		isRetryable := isCustomSwitch ||
 			isCustomRetry ||
 			isNetworkErr ||
+			isAccount403IsolationSentinel(errStr) ||
 			errStr == "MODEL_NOT_SUPPORTED" ||
 			errStr == "CAPACITY_EXHAUSTED" ||
 			errStr == "QUOTA_EXHAUSTED" ||
@@ -184,6 +158,12 @@ func (sc *serveContext) runRetryLoop(w http.ResponseWriter, r *http.Request) {
 		if lastUsedAccount != nil {
 			accId := lastUsedAccount.ID
 			email := lastUsedAccount.Email
+
+			if isAccount403IsolationSentinel(errAttempt.Error()) {
+				if sc.handleAccount403Isolation(lastUsedAccount, errAttempt.Error()) {
+					switchedAccount = true
+				}
+			}
 
 			if errAttempt.Error() == "MODEL_NOT_SUPPORTED" {
 				sc.h.logFn(fmt.Sprintf("🚫 [模型能力学习] 账号 %s 不支持模型 %s (上游 404)，已标记 24h 模型级屏蔽并自动切换支持该模型的账号重试...", email, sc.currentModel))
@@ -331,7 +311,7 @@ func (sc *serveContext) runRetryLoop(w http.ResponseWriter, r *http.Request) {
 		}
 
 		shouldRetry := isRetryable && attempt < maxRetries
-		if errAttempt.Error() == "MODEL_NOT_SUPPORTED" || isCustomSwitch {
+		if errAttempt.Error() == "MODEL_NOT_SUPPORTED" || isCustomSwitch || isAccount403IsolationSentinel(errAttempt.Error()) {
 			if !sc.hasAnyNonExcludedAccount(targetChan) {
 				shouldRetry = false
 			}

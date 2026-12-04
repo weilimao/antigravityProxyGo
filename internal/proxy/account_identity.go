@@ -168,13 +168,22 @@ func (h *ProxyHandler) clientForAttempt(ro *routeOutcome) *http.Client {
 			accountKey = strings.TrimSpace(ro.poolAccount.Email)
 		}
 		if accountKey != "" {
+			if ro.useHTTP2 {
+				return netutil.GetAccountH2Client(accountKey, timeout)
+			}
 			return netutil.GetAccountClient(accountKey, timeout)
 		}
 	}
 	if ro != nil && ro.customHeaders != nil {
 		if auth := strings.TrimSpace(ro.customHeaders.Get("Authorization")); auth != "" {
+			if ro.useHTTP2 {
+				return netutil.GetAccountH2Client(auth, timeout)
+			}
 			return netutil.GetAccountClient(auth, timeout)
 		}
+	}
+	if ro != nil && ro.useHTTP2 {
+		return netutil.GetAccountH2Client("", timeout)
 	}
 	if h.client != nil {
 		return h.client

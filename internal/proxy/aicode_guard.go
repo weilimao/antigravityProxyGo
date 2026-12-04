@@ -1,0 +1,185 @@
+package proxy
+
+import (
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+// aicode_guard.go: aicode.googleapis.com (HTTP/2 gRPC + Gateway JSON/SSE) 防泄漏护栏与追踪头隔离。
+// 职责：
+//  1. 识别 application/grpc 二进制流与 HTTP JSON/SSE 请求；
+//  2. 拦截 Shadow / 遥测类接口（如 UserSettings 影子调用、TelemetryService、RecordMetrics），阻断跨号泄漏；
+//  3. 在免登录占位态（!isGoogleAuth）下，对 AICode 非模型外围请求执行本地 Mock 或标准 gRPC 终止帧，
+//     严禁非法占位 Token 直穿 aicode.googleapis.com；
+//  4. 对 HTTP JSON/SSE 推理请求接入标准号池路由，并在切号或免登代发时轮换 X-Aicode-* 追踪头。
+
+var aiCodeTrackingHeaders = []string{
+	"X-Aicode-Request-Id",
+	"X-Aicode-Prompt-Id",
+	"X-Aicode-Trajectory-Id",
+}
+
+// isGRPCRequest 判断入站 HTTP 请求是否为 gRPC / gRPC-Web 协议请求。
+func isGRPCRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return isGRPCHeaders(r.Header)
+}
+
+func isGRPCHeaders(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(h.Get("Content-Type")))
+	return strings.HasPrefix(ct, "application/grpc")
+}
+
+// isAICodeTelemetryOrShadowPath 判定 AICode 路径是否属于遥测埋点或 UserSettings 影子评估接口。
+func isAICodeTelemetryOrShadowPath(targetPath string) bool {
+	p := strings.ToLower(targetPath)
+	return strings.Contains(p, "recordcodeassistmetrics") ||
+		strings.Contains(p, "recordmetrics") ||
+		strings.Contains(p, "reportmetrics") ||
+		strings.Contains(p, "recordclientevent") ||
+		strings.Contains(p, "recordtrajectoryanalytics") ||
+		strings.Contains(p, "recordsmartchoicesfeedback") ||
+		strings.Contains(p, "sendtelemetry") ||
+		strings.Contains(p, "telemetryservice") ||
+		strings.Contains(p, "logevent") ||
+		strings.Contains(p, "/v1/usersettingsservice") ||
+		strings.Contains(p, "setusersettings") ||
+		strings.Contains(p, "setcodeassistglobalusersetting")
+}
+
+// isAICodeInferencePath 判定 AICode 路径是否属于模型推理 / 内容生成接口。
+func isAICodeInferencePath(targetPath string) bool {
+	p := strings.ToLower(targetPath)
+	return strings.Contains(p, "generatecontent") ||
+		strings.Contains(p, "streamgeneratecontent") ||
+		strings.Contains(p, "generatechat") ||
+		strings.Contains(p, "generatecode") ||
+		strings.Contains(p, "aicode_content") ||
+		strings.Contains(p, "predict")
+}
+
+// shouldRouteAICodeThroughPool 判断 aicode.googleapis.com 请求是否走号池选号与切号重试。
+// 第一阶段策略：HTTP JSON/SSE 模型推理请求走号池；二进制 application/grpc 保持单号 HTTP/2 连接隔离透传，
+// 避免在无完整 Protobuf Schema 的情况下误伤或遗漏二进制内嵌 project/sessionId 改写。
+func shouldRouteAICodeThroughPool(targetHost, targetPath string, isGRPC bool) bool {
+	if !isAICodeHost(targetHost) || isGRPC {
+		return false
+	}
+	return isAICodeInferencePath(targetPath)
+}
+
+// shouldRouteRequestThroughPool 统一判断本次请求是否接入号池选号与切号重试循环。
+func shouldRouteRequestThroughPool(targetHost, targetPath string, isGRPC, isGoogleAuth bool) bool {
+	if isAICodeHost(targetHost) {
+		return shouldRouteAICodeThroughPool(targetHost, targetPath, isGRPC)
+	}
+	return shouldRouteV1InternalThroughPool(targetPath, targetHost, isGoogleAuth)
+}
+
+// handleAICodeGuard 在 ServeHTTP 进入上游前拦截 AICode 域名上的高风险遥测、影子请求与免登占位请求。
+func (h *ProxyHandler) handleAICodeGuard(w http.ResponseWriter, r *http.Request, targetHost, targetPath string, isGoogleAuth bool) bool {
+	if !isAICodeHost(targetHost) {
+		return false
+	}
+
+	isGRPC := isGRPCRequest(r)
+
+	// 1. 遥测与 Shadow UserSettings 请求一律在本地静默消化，防止跨号污染与指标泄漏
+	if isAICodeTelemetryOrShadowPath(targetPath) {
+		if h != nil && h.logFn != nil {
+			h.logFn(fmt.Sprintf("🛡️ [AICode 防护] 本地静默拦截遥测/影子配置请求 (%s, grpc=%v)", targetPath, isGRPC))
+		}
+		if isGRPC {
+			writeGRPCStatusResponse(w, "0", "")
+		} else {
+			writeJSONBytes(w, http.StatusOK, []byte(`{}`))
+		}
+		return true
+	}
+
+	// 2. 免登录占位态（!isGoogleAuth）下的非推理外围请求，禁止将无效占位 Token 发往 aicode.googleapis.com
+	if !isGoogleAuth && !isAICodeInferencePath(targetPath) {
+		if h != nil && h.logFn != nil {
+			h.logFn(fmt.Sprintf("🛡️ [AICode 防护] 本地拦截免登录占位外围请求 (%s, grpc=%v)", targetPath, isGRPC))
+		}
+		if isGRPC {
+			// 返回标准 gRPC UNAUTHENTICATED (16)，促使客户端回退主通道而非触发 live TOS_VIOLATION 观测
+			writeGRPCStatusResponse(w, "16", "guest mode blocked on aicode grpc endpoint")
+			return true
+		}
+
+		p := strings.ToLower(targetPath)
+		switch {
+		case strings.Contains(p, "fetchuserinfo"):
+			writeJSONBytes(w, http.StatusOK, buildMockUserInfoResponse())
+		case strings.Contains(p, "listexperiments"):
+			writeJSONBytes(w, http.StatusOK, buildMockExperimentsResponse())
+		case strings.Contains(p, "quota_status") || strings.Contains(p, "retrieveuserquota"):
+			mockQuota := []byte(`{"groups":[{"displayName":"Gemini Models","buckets":[{"displayName":"Five Hour Limit","remainingFraction":1.0}]}]}`)
+			writeJSONBytes(w, http.StatusOK, mockQuota)
+		default:
+			writeJSONBytes(w, http.StatusOK, []byte(`{}`))
+		}
+		return true
+	}
+
+	return false
+}
+
+// rotateAICodeTracingHeaders 当发往 AICode 的请求处于切号重试（attemptIndex > 0）或免登号池代发时，
+// 仅对客户端原本携带的 X-Aicode-* 追踪头重新派生 UUID，切断跨账号静态追踪标识关联。
+func rotateAICodeTracingHeaders(headers http.Header, attemptIndex int, hasPoolAccount bool, isGoogleAuth bool) {
+	if headers == nil || !hasPoolAccount {
+		return
+	}
+	if attemptIndex == 0 && isGoogleAuth {
+		return
+	}
+	for _, hName := range aiCodeTrackingHeaders {
+		if hasHeaderCaseInsensitive(headers, hName) {
+			headers.Set(hName, uuid.NewString())
+		}
+	}
+}
+
+func hasHeaderCaseInsensitive(headers http.Header, name string) bool {
+	if headers.Get(name) != "" {
+		return true
+	}
+	lowerTarget := strings.ToLower(name)
+	for k, vals := range headers {
+		if strings.ToLower(k) == lowerTarget && len(vals) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSONBytes(w http.ResponseWriter, status int, payload []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	w.WriteHeader(status)
+	_, _ = w.Write(payload)
+}
+
+func writeGRPCStatusResponse(w http.ResponseWriter, grpcStatus, grpcMsg string) {
+	w.Header().Set("Content-Type", "application/grpc")
+	w.Header().Add("Trailer", "Grpc-Status")
+	if grpcMsg != "" {
+		w.Header().Add("Trailer", "Grpc-Message")
+	}
+	w.WriteHeader(http.StatusOK)
+	w.Header().Set("Grpc-Status", grpcStatus)
+	if grpcMsg != "" {
+		w.Header().Set("Grpc-Message", grpcMsg)
+	}
+}

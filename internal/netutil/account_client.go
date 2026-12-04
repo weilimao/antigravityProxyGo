@@ -140,6 +140,7 @@ func CloseAccountIdleConnections(accountKey string) {
 	if exists && tr != nil {
 		tr.CloseIdleConnections()
 	}
+	CloseAccountH2IdleConnections(accountKey)
 }
 
 // CloseAccountTransport 关闭并移除指定账号的专属空闲连接池。
@@ -158,6 +159,7 @@ func CloseAccountTransport(accountKey string) {
 	if tr != nil {
 		tr.CloseIdleConnections()
 	}
+	CloseAccountH2Transport(accountKey)
 }
 
 // ResetAllAccountTransports 关闭并清空所有账号的专属连接池及全局共享连接池的空闲连接。
@@ -177,4 +179,5 @@ func ResetAllAccountTransports() {
 	if sharedTransport != nil {
 		sharedTransport.CloseIdleConnections()
 	}
+	ResetAllAccountH2Transports()
 }

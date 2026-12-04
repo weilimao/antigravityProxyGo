@@ -422,7 +422,7 @@ func (pe *ProxyEngine) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	isTargetHost := strings.Contains(host, "generativelanguage.googleapis.com") || strings.Contains(host, "cloudcode-pa.googleapis.com") || strings.Contains(host, "cloudaicompanion.googleapis.com") || strings.Contains(host, "aiplatform.googleapis.com")
+	isTargetHost := isMITMTargetHost(host)
 
 	pe.Lock()
 	shouldDecrypt := pe.isInterceptMode && isTargetHost
@@ -466,9 +466,7 @@ func (pe *ProxyEngine) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 
-	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{*cert},
-	}
+	tlsConfig := buildMITMTLSConfig(cert, host)
 
 	tlsClientConn := tls.Server(clientConn, tlsConfig)
 	errHandshake := tlsClientConn.Handshake()
@@ -477,24 +475,8 @@ func (pe *ProxyEngine) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var connToEnqueue net.Conn = tlsClientConn
-	if relayUserID != "" {
-		relayAPIKeyID, _ := r.Context().Value(RelayAPIKeyCtxKey).(string)
-		connToEnqueue = &MetadataConn{
-			Conn:          tlsClientConn,
-			RelayUserID:   relayUserID,
-			RelayAPIKeyID: relayAPIKeyID,
-		}
-	}
-
-	// Enqueue to decrypted HTTP Server
-	pe.logFn(fmt.Sprintf("🔗 [CONNECT 计时] 隧道建立完成 (%s): %dms", host, time.Since(connectStart).Milliseconds()))
-	select {
-	case pe.mitmListener.conns <- connToEnqueue:
-	case <-time.After(3 * time.Second): // 允许排队等待最长 3 秒，避免高并发下瞬间溢出丢弃
-		// Timeout, close connection
-		tlsClientConn.Close()
-	}
+	relayAPIKeyID, _ := r.Context().Value(RelayAPIKeyCtxKey).(string)
+	pe.dispatchMITMConn(tlsClientConn, host, relayUserID, relayAPIKeyID, connectStart)
 }
 
 // setupBidirectionalTunnel establishes a bidirectional data tunnel between two connections

@@ -34,7 +34,7 @@ func (sc *serveContext) routeForAttempt(attemptIndex int) (*routeOutcome, error)
 	var poolChannel string
 
 	isGoogleAuth := isGoogleOAuthToken(sc.r.Header.Get("Authorization"))
-	isPoolReq := shouldRouteV1InternalThroughPool(localTargetPath, localTargetHost, isGoogleAuth)
+	isPoolReq := shouldRouteRequestThroughPool(localTargetHost, localTargetPath, isGRPCRequest(sc.r), isGoogleAuth)
 
 	if isPoolReq {
 		usePool = true
@@ -51,6 +51,9 @@ func (sc *serveContext) routeForAttempt(attemptIndex int) (*routeOutcome, error)
 			return nil, errors.New("QUOTA_EXHAUSTED")
 		}
 
+		// 切号后立即校验压缩阈值：若已切换至新账号且上下文满足 MinContextTokens，先压缩再占槽与转发。
+		sc.maybeCompactAfterAccountSwitch(poolChannel, poolAccount)
+
 		// 选号通过后立即占用并发槽:本次请求打到该账号起算占 1 个槽,
 		// 直到本次请求结束(forwardForAttempt 顶部 defer 释放)。
 		sc.h.accountMgr.AcquireAccount(poolAccount.ID)
@@ -60,6 +63,7 @@ func (sc *serveContext) routeForAttempt(attemptIndex int) (*routeOutcome, error)
 
 	if poolAccount != nil {
 		customHeaders.Set("Authorization", "Bearer "+poolAccount.GetAccessToken())
+		rotateAICodeTracingHeaders(customHeaders, attemptIndex, true, isGoogleAuth)
 		sc.allocatedAccount = poolAccount.Email
 
 		if attemptIndex == 0 {
@@ -520,11 +524,13 @@ func (sc *serveContext) routeForAttempt(attemptIndex int) (*routeOutcome, error)
 
 	// 路由完成:把 localTargetHost/Path + customHeaders + finalReqBody + poolAccount 打包返回,
 	// forward/classify 阶段读这些(原值); sc.targetHost/targetPath 在路由后保持 setup 原值不动。
+	useHTTP2 := sc.r.ProtoMajor == 2 || isGRPCRequest(sc.r) || isAICodeHost(localTargetHost)
 	return &routeOutcome{
 		poolAccount:   poolAccount,
 		targetHost:    localTargetHost,
 		targetPath:    localTargetPath,
 		customHeaders: customHeaders,
 		finalReqBody:  finalReqBody,
+		useHTTP2:      useHTTP2,
 	}, nil
 }

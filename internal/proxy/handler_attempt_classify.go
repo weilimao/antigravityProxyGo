@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,8 @@ func (sc *serveContext) classifyResponse(attemptIndex int, ro *routeOutcome, fo 
 	headers := fo.headers
 	body := fo.body
 	isStreamed := fo.streamed
+	sc.lastValidationURL = ""
+	sc.respTrailers = fo.trailers
 
 	// 非流式响应提取 thoughtSignature 并缓存，下次请求注入到 functionCall parts
 	if isRealModelRequest(ro.targetPath) && sc.rawSessionKey != "" {
@@ -78,6 +81,13 @@ func (sc *serveContext) classifyResponse(attemptIndex int, ro *routeOutcome, fo 
 		}
 	}
 
+	if ro.poolAccount == nil && isFetchAvailableModelsPath(ro.targetPath) && (status == 401 || status == 403 || status == 429) {
+		if fbStatus, fbHeaders, fbBody, ok := sc.tryFallbackFetchAvailableModelsFromPool(ro); ok {
+			return fbStatus, fbHeaders, fbBody, false, nil
+		}
+		return status, headers, body, false, nil
+	}
+
 	if status == 401 {
 		return 401, headers, body, false, errors.New("TOKEN_EXPIRED")
 	}
@@ -89,37 +99,16 @@ func (sc *serveContext) classifyResponse(attemptIndex int, ro *routeOutcome, fo 
 	}
 
 	// Handle Google Quota 429 Interception to prevent IDE infinite loop
-	if status == 429 && strings.Contains(ro.targetPath, "retrieveUserQuota") {
-		sc.h.logFn("⚠️ Intercepted 429 from Google Quota API. Mocking 200 OK to prevent IDE infinite loop.")
-		mockQuotaResponse := map[string]interface{}{
-			"quotaSummaries": []interface{}{
-				map[string]interface{}{"model": "Gemini Weekly Quota", "usedFraction": 1.0},
-				map[string]interface{}{"model": "Gemini 5-Hour Quota", "usedFraction": 1.0},
-				map[string]interface{}{"model": "Claude Weekly Quota", "usedFraction": 1.0},
-				map[string]interface{}{"model": "Claude 5-Hour Quota", "usedFraction": 1.0},
-			},
-			"groups": []interface{}{
-				map[string]interface{}{
-					"displayName": "Gemini Models",
-					"buckets": []interface{}{
-						map[string]interface{}{"displayName": "Weekly Limit", "remainingFraction": 0.0},
-						map[string]interface{}{"displayName": "Five Hour Limit", "remainingFraction": 0.0},
-					},
-				},
-				map[string]interface{}{
-					"displayName": "Claude and GPT models",
-					"buckets": []interface{}{
-						map[string]interface{}{"displayName": "Weekly Limit", "remainingFraction": 0.0},
-						map[string]interface{}{"displayName": "Five Hour Limit", "remainingFraction": 0.0},
-					},
-				},
-			},
+	if status == 429 && isRetrieveUserQuotaPath(ro.targetPath) {
+		unlocked := sc.h.canUnlockClientQuota("")
+		if unlocked {
+			sc.h.logFn("⚠️ Intercepted 429 from Google Quota API. Mocking 200 OK (unlocked by pool availability).")
+		} else {
+			sc.h.logFn("⚠️ Intercepted 429 from Google Quota API. Mocking 200 OK to prevent IDE infinite loop.")
 		}
-		mockBytes, _ := json.Marshal(mockQuotaResponse)
-		headersCopy := make(map[string][]string)
-		for k, v := range headers {
-			headersCopy[k] = v
-		}
+		mockBytes := buildRetrieveUserQuotaMockResponse(ro.targetPath, unlocked)
+		headersCopy := cloneHeaderMap(headers)
+		stripContentEncoding(http.Header(headersCopy))
 		headersCopy["Content-Length"] = []string{strconv.Itoa(len(mockBytes))}
 		headersCopy["Content-Type"] = []string{"application/json"}
 		return 200, headersCopy, mockBytes, false, nil
@@ -140,9 +129,10 @@ func (sc *serveContext) classifyResponse(attemptIndex int, ro *routeOutcome, fo 
 		}
 	}
 
-	// 429 Quota Error
+	// 429 Quota Error / 403 Account Forbidden / 402 Credits
 	if (status == 429 || status == 403 || status == 402) && !strings.Contains(ro.targetPath, "retrieveUserQuota") {
-		bodyStr := string(body)
+		rawErrBody := decompressIfNeeded(body, headers)
+		bodyStr := string(rawErrBody)
 		bodyStrLower := strings.ToLower(bodyStr)
 		isCreditExempt := strings.Contains(bodyStrLower, "credit") || strings.Contains(bodyStrLower, "balance") || strings.Contains(bodyStrLower, "overage") || strings.Contains(bodyStrLower, "insufficient credits") || strings.Contains(bodyStrLower, "insufficient balance") || strings.Contains(bodyStrLower, "insufficient funds") || strings.Contains(bodyStrLower, "billing")
 
@@ -151,17 +141,6 @@ func (sc *serveContext) classifyResponse(attemptIndex int, ro *routeOutcome, fo 
 		}
 
 		if status == 429 || status == 403 || status == 402 {
-			bodyStrLower := strings.ToLower(bodyStr)
-			// 区分「真配额耗尽」与「瞬时速率/并发限制」:
-			// antigravity 个人号(v1internal 上游)在同一 sessionKey 瞬时并发打同一账号时,
-			// Google 回 429 RESOURCE_EXHAUSTED 但 body 内无任何 long-term 配额信号
-			// (无 resetTime / quota limit / daily / concurrent 等字样),仅通用 exhausted 语。
-			// 这种 3~5 秒后异步 quotaFetch 即测得配额正常(见 retry loop「配额恢复」日志),
-			// 实质是瞬时速率/并发槽满,而非长期配额耗尽。
-			// 旧逻辑一律判 QUOTA_EXHAUSTED -> 挂 5 分钟冷静期 -> 主+子并发挤同号时雪崩。
-			// 现拆分:仅当 body 含明确长期配额信号(daily/resetTime/quota limit/duration/sustainable)
-			// 才判 QUOTA_EXHAUSTED;否则判 RATE_LIMITED,由 retry loop 短冷静期(10s)+ 异步 quotaFetch
-			// 兜底自愈,避免把几秒的瞬时拒绝延展成 5 分钟拉黑。
 			isLongTermQuota := strings.Contains(bodyStrLower, "daily") ||
 				strings.Contains(bodyStrLower, "resettime") ||
 				strings.Contains(bodyStrLower, "reset_time") ||
@@ -181,6 +160,12 @@ func (sc *serveContext) classifyResponse(attemptIndex int, ro *routeOutcome, fo 
 			if isRateLimited {
 				return 429, headers, body, false, errors.New("RATE_LIMITED")
 			}
+		}
+
+		if status == 403 {
+			sentinel, valURL := classifyAccountForbidden403(rawErrBody)
+			sc.lastValidationURL = valURL
+			return 403, headers, body, false, errors.New(sentinel)
 		}
 	}
 
@@ -260,6 +245,13 @@ func (sc *serveContext) classifyResponse(attemptIndex int, ro *routeOutcome, fo 
 				hitRate = float64(sc.cachedTokens) / float64(sc.inTokens) * 100.0
 			}
 			sc.h.logFn(fmt.Sprintf("📊 [%s] Usage: %d In | %d Out | %d Cached (Hit rate: %.1f%%)", sc.currentModel, sc.inTokens, sc.outTokens, sc.cachedTokens, hitRate))
+		}
+	}
+
+	if status == 200 && !isStreamed {
+		if unlockedBody, unlockedHeaders, changed := sc.h.unlockQuotaResponseIfNeeded(ro.targetHost, ro.targetPath, status, headers, body); changed {
+			body = unlockedBody
+			headers = unlockedHeaders
 		}
 	}
 
