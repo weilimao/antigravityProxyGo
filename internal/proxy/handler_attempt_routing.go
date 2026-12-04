@@ -53,6 +53,15 @@ func (sc *serveContext) routeForAttempt(attemptIndex int) (*routeOutcome, error)
 
 		// 切号后立即校验压缩阈值：若已切换至新账号且上下文满足 MinContextTokens，先压缩再占槽与转发。
 		sc.maybeCompactAfterAccountSwitch(poolChannel, poolAccount)
+		if sc.excludedAccountIDs[poolAccount.ID] {
+			nextPicked, nextLimit, nextOverloaded := sc.pickSessionPoolAccount(poolChannel, true)
+			poolAccount = nextPicked
+			limit = nextLimit
+			overloaded = nextOverloaded
+			if poolAccount == nil {
+				return nil, errors.New("QUOTA_EXHAUSTED")
+			}
+		}
 
 		// 选号通过后立即占用并发槽:本次请求打到该账号起算占 1 个槽,
 		// 直到本次请求结束(forwardForAttempt 顶部 defer 释放)。

@@ -60,7 +60,8 @@ function retryFingerprint(log: any): string | null {
     const model = log.model;
     if (!sid || !path || !model) return null;
     if (typeof log.inTokens !== 'number' || log.inTokens <= 0) return null;
-    return `${sid}|${path}|${model}|${log.inTokens}`;
+    const kind = log.isCompact ? 'compact' : 'normal';
+    return `${sid}|${path}|${model}|${kind}|${log.inTokens}`;
 }
 
 // pickDisplayLog: 同组多条中选出"最终成功展示"的那一条。
@@ -134,6 +135,7 @@ export interface LogsRowSlot {
     hitModelText: HTMLSpanElement;
     reasoningBadge: HTMLSpanElement;
     nvidiaBadge: HTMLSpanElement;
+    compactBadge: HTMLSpanElement;
     account: HTMLSpanElement;
     modelCell: HTMLTableCellElement;
     inTokens: HTMLSpanElement;
@@ -195,9 +197,13 @@ export function buildLogsRowSlot(): LogsRowSlot {
     const nvidiaBadge = makeSpan('inline-flex items-center px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-400 dark:border-emerald-900/40 flex-none');
     nvidiaBadge.style.display = 'none';
     nvidiaBadge.textContent = 'NVIDIA';
+    const compactBadge = makeSpan('inline-flex items-center px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/40 flex-none');
+    compactBadge.style.display = 'none';
+    compactBadge.textContent = '上下文压缩';
     modelNameRow.appendChild(modelName);
     modelNameRow.appendChild(reasoningBadge);
     modelNameRow.appendChild(nvidiaBadge);
+    modelNameRow.appendChild(compactBadge);
 
     const hitModelRow = document.createElement('div');
     hitModelRow.className = 'flex items-center gap-1 min-w-0';
@@ -255,7 +261,7 @@ export function buildLogsRowSlot(): LogsRowSlot {
     tr.appendChild(statusCell);
     tr.appendChild(btnCell);
 
-    return { tr, timestamp, method, host, methodHostCell, path, sessionId, modelName, hitModelRow, hitModelText, reasoningBadge, nvidiaBadge, account, modelCell, inTokens, outTokens, cost, responseTime, duration, hitRate, cacheBadge, httpCode, viewBtn };
+    return { tr, timestamp, method, host, methodHostCell, path, sessionId, modelName, hitModelRow, hitModelText, reasoningBadge, nvidiaBadge, compactBadge, account, modelCell, inTokens, outTokens, cost, responseTime, duration, hitRate, cacheBadge, httpCode, viewBtn };
 }
 
 export function updateLogsRowSlot(slot: LogsRowSlot, log: any, dict: any) {
@@ -292,6 +298,9 @@ export function updateLogsRowSlot(slot: LogsRowSlot, log: any, dict: any) {
     if (log.hitModel) {
         titleParts.push(`命中模型: ${log.hitModel}`);
     }
+    if (log.isCompact) {
+        titleParts.push('请求类型: 上下文压缩');
+    }
     if (log.account) {
         titleParts.push(`分发账号: ${log.account}`);
     }
@@ -311,6 +320,15 @@ export function updateLogsRowSlot(slot: LogsRowSlot, log: any, dict: any) {
         slot.nvidiaBadge.style.display = '';
     } else {
         slot.nvidiaBadge.style.display = 'none';
+    }
+
+    // 上下文自动压缩请求专属标签
+    if (log.isCompact) {
+        slot.compactBadge.style.display = '';
+        slot.compactBadge.textContent = dict.compactBadge || (state.currentLanguage === 'zh' ? '上下文压缩' : 'Compact');
+        slot.compactBadge.setAttribute('title', dict.compactTooltip || (state.currentLanguage === 'zh' ? '本次请求为代理侧上下文自动压缩摘要请求' : 'Context auto-compaction summary request'));
+    } else {
+        slot.compactBadge.style.display = 'none';
     }
 
     if (log.account) {

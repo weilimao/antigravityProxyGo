@@ -45,6 +45,8 @@ type RequestLog struct {
 	RequestHeaders string `json:"request_headers"`
 	// CacheStatus 缓存命中标记(HIT/MISS/NONE), 与 stats.RequestLog.CacheStatus 同义。
 	CacheStatus string `json:"cache_status"`
+	// IsCompact 标记本次请求是否为代理侧上下文自动压缩摘要请求。
+	IsCompact bool `json:"is_compact"`
 }
 
 // InsertRequestLog inserts a new request log into the database
@@ -53,20 +55,25 @@ func InsertRequestLog(log *RequestLog) error {
 		return fmt.Errorf("database not initialized")
 	}
 
+	isCompactInt := 0
+	if log.IsCompact {
+		isCompactInt = 1
+	}
+
 	query := `
 		INSERT INTO request_logs (
 			server_log_id, req_id, timestamp, mode, user_id, model_name,
 			in_tokens, out_tokens, cached_tokens, cost, input_cost, output_cost, cached_cost, duration_ms, first_byte_ms, status_code,
 			method, host, path, session_id, family, hit_model, reasoning_effort,
-			request_body, request_headers, cache_status
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			request_body, request_headers, cache_status, is_compact
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 
 	res, err := GlobalDB.Exec(query,
 		log.ServerLogID, log.ReqID, log.Timestamp, log.Mode, log.UserID, log.ModelName,
 		log.InTokens, log.OutTokens, log.CachedTokens, log.Cost, log.InputCost, log.OutputCost, log.CachedCost, log.DurationMs, log.FirstByteMs, log.StatusCode,
 		log.Method, log.Host, log.Path, log.SessionID, log.Family, log.HitModel, log.ReasoningEffort,
-		log.RequestBody, log.RequestHeaders, log.CacheStatus,
+		log.RequestBody, log.RequestHeaders, log.CacheStatus, isCompactInt,
 	)
 	if err != nil {
 		LastInsertError = err.Error()
@@ -225,7 +232,7 @@ func QueryRecentLocalRequests(limit int) []*RequestLog {
 			id, server_log_id, req_id, timestamp, mode, user_id, model_name,
 			in_tokens, out_tokens, cached_tokens, cost, input_cost, output_cost, cached_cost, duration_ms, first_byte_ms, status_code,
 			method, host, path, session_id, family, hit_model, reasoning_effort,
-			request_body, request_headers, cache_status
+			request_body, request_headers, cache_status, is_compact
 		FROM request_logs
 		WHERE mode = 'local'
 		ORDER BY id DESC
@@ -240,14 +247,16 @@ func QueryRecentLocalRequests(limit int) []*RequestLog {
 	var logs []*RequestLog
 	for rows.Next() {
 		var l RequestLog
+		var isCompactInt int
 		if err := rows.Scan(
 			&l.ID, &l.ServerLogID, &l.ReqID, &l.Timestamp, &l.Mode, &l.UserID, &l.ModelName,
 			&l.InTokens, &l.OutTokens, &l.CachedTokens, &l.Cost, &l.InputCost, &l.OutputCost, &l.CachedCost, &l.DurationMs, &l.FirstByteMs, &l.StatusCode,
 			&l.Method, &l.Host, &l.Path, &l.SessionID, &l.Family, &l.HitModel, &l.ReasoningEffort,
-			&l.RequestBody, &l.RequestHeaders, &l.CacheStatus,
+			&l.RequestBody, &l.RequestHeaders, &l.CacheStatus, &isCompactInt,
 		); err != nil {
 			return nil
 		}
+		l.IsCompact = isCompactInt != 0
 		logs = append(logs, &l)
 	}
 	return logs
@@ -280,11 +289,15 @@ func UpsertLocalRequestLog(log *RequestLog) (bool, error) {
 	if log.Mode == "" {
 		log.Mode = "local"
 	}
+	isCompactInt := 0
+	if log.IsCompact {
+		isCompactInt = 1
+	}
 	res, err := GlobalDB.Exec(`
 		UPDATE request_logs
-		SET request_body = ?, request_headers = ?, cache_status = ?
+		SET request_body = ?, request_headers = ?, cache_status = ?, is_compact = ?
 		WHERE req_id = ? AND mode = 'local'
-	`, log.RequestBody, log.RequestHeaders, log.CacheStatus, log.ReqID)
+	`, log.RequestBody, log.RequestHeaders, log.CacheStatus, isCompactInt, log.ReqID)
 	if err != nil {
 		return false, err
 	}

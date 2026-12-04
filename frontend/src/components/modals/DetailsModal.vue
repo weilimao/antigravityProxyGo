@@ -56,6 +56,12 @@
         <span class="text-outline" data-i18n="colHitModel">命中模型</span>
         <span class="font-data-mono text-emerald-600 dark:text-emerald-400 font-semibold" id="modalHitModel">-</span>
       </div>
+      <div class="flex flex-col gap-1 hidden" id="modalCompactWrapper">
+        <span class="text-outline" data-i18n="reqType">请求类型</span>
+        <div>
+          <span class="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/40" id="modalCompactBadge" data-i18n="reqTypeCompact">上下文压缩</span>
+        </div>
+      </div>
     </div>
     <!-- JSON 双栏区：左=请求头 右=请求体 -->
     <div class="grid grid-cols-1 md:grid-cols-2 gap-3 flex-1 min-h-0">

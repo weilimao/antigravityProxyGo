@@ -565,10 +565,40 @@ func mergeAnchorSummaryIntoFirstRecent(firstRecent json.RawMessage, summaryText 
 	return marshalJSONNoEscapeHTML(fallbackMsg)
 }
 
+func appendTextPartToUserContent(raw json.RawMessage, text string) (json.RawMessage, error) {
+	partBytes, err := marshalJSONNoEscapeHTML(map[string]string{
+		"text": text,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var parsed compactRawContent
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	newParts := make([]json.RawMessage, 0, len(parsed.Parts)+1)
+	newParts = append(newParts, parsed.Parts...)
+	newParts = append(newParts, partBytes)
+	encodedParts := marshalRawSliceAsJSONArray(newParts)
+
+	if pStart, pEnd, ok := findJSONFieldValueSpan(raw, "parts"); ok {
+		out := make([]byte, 0, len(raw)-(pEnd-pStart)+len(encodedParts))
+		out = append(out, raw[:pStart]...)
+		out = append(out, encodedParts...)
+		out = append(out, raw[pEnd:]...)
+		return out, nil
+	}
+	return marshalJSONNoEscapeHTML(map[string]interface{}{
+		"role":  "user",
+		"parts": newParts,
+	})
+}
+
 // buildSummaryPromptContents 组装发往摘要模型的历史切片 + 7 章节摘要指令。
 // 对 inlineData 大块二进制做占位替换，避免轻量/纯文本摘要模型因二进制媒体负载拒收或超时。
+// 若历史末尾本就是 user 轮次，则将摘要指令自然合并入该 user 轮次 parts 尾部，避免伪造合成 model 回复。
 func buildSummaryPromptContents(older []json.RawMessage) ([]json.RawMessage, error) {
-	sanitized := make([]json.RawMessage, 0, len(older)+2)
+	sanitized := make([]json.RawMessage, 0, len(older)+1)
 	var lastRole string
 
 	for _, raw := range older {
@@ -608,14 +638,10 @@ func buildSummaryPromptContents(older []json.RawMessage) ([]json.RawMessage, err
 		sanitized = append(sanitized, raw)
 	}
 
-	// 确保最后一条指令之前为 model 角色，满足 Gemini 角色交替约束
-	if lastRole == "user" || lastRole == "" {
-		ackBytes, err := marshalJSONNoEscapeHTML(map[string]interface{}{
-			"role":  "model",
-			"parts": []map[string]string{{"text": "Understood."}},
-		})
-		if err == nil {
-			sanitized = append(sanitized, ackBytes)
+	if lastRole == "user" && len(sanitized) > 0 {
+		if merged, err := appendTextPartToUserContent(sanitized[len(sanitized)-1], officialCompactionPrompt); err == nil {
+			sanitized[len(sanitized)-1] = merged
+			return sanitized, nil
 		}
 	}
 

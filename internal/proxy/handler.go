@@ -108,6 +108,7 @@ func NewProxyHandler(
 		logFn,
 	)
 	h.idleCompactor.SetTokenRefresh(tokenRefresh)
+	h.idleCompactor.SetTelemetryTrackers(statsTracker, usageTracker, errLogger)
 	return h
 }
 
@@ -145,6 +146,7 @@ func (h *ProxyHandler) ensureIdleCompactor() *IdleCompactor {
 			h.logFn,
 		)
 		h.idleCompactor.SetTokenRefresh(h.tokenRefresh)
+		h.idleCompactor.SetTelemetryTrackers(h.statsTracker, h.usageTracker, h.errLogger)
 		return h.idleCompactor
 	}
 	if h.SettingsMgr != nil {
@@ -159,6 +161,7 @@ func (h *ProxyHandler) ensureIdleCompactor() *IdleCompactor {
 	if h.tokenRefresh != nil {
 		h.idleCompactor.SetTokenRefresh(h.tokenRefresh)
 	}
+	h.idleCompactor.SetTelemetryTrackers(h.statsTracker, h.usageTracker, h.errLogger)
 	return h.idleCompactor
 }
 
@@ -624,11 +627,22 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	idleCompacted := false
 	freshlySummarized := false
+	var preExcludedAccountIDs map[string]bool
 	if ic := h.ensureIdleCompactor(); ic != nil && len(bodyBytes) > 0 {
 		compactMeta := IdleCompactRequestMeta{
 			TargetHost:       targetHost,
 			InboundUserAgent: inboundUA,
+			InboundHeaders:   r.Header.Clone(),
 			Channel:          poolChannel,
+			OnAccountRejected: func(accID string) {
+				if accID == "" {
+					return
+				}
+				if preExcludedAccountIDs == nil {
+					preExcludedAccountIDs = make(map[string]bool)
+				}
+				preExcludedAccountIDs[accID] = true
+			},
 		}
 		if newBytes, compacted, summarized := ic.ProcessRequestDetailed(r.Context(), sessionKey, currentModel, bodyBytes, targetPath, compactMeta); compacted && len(newBytes) > 0 {
 			bodyBytes = newBytes
@@ -764,6 +778,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sessionKey:          sessionKey,
 		maxBodyBytes:        maxBodyBytes,
 		lastRoutedAccountID: prevBoundAccountID,
+		excludedAccountIDs:  preExcludedAccountIDs,
 		freshlySummarized:   freshlySummarized,
 		relayCompacted:      relayCompacted,
 	}

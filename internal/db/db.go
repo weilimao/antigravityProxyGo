@@ -106,6 +106,8 @@ func runMigrations(db *sql.DB, dataDir string) error {
 		-- cache_status: 缓存命中标记(HIT/MISS/NONE), 与 stats.RequestLog.CacheStatus 同义,
 		-- 供 DB 回填内存环后前端「缓存」列与命中筛选还原展示。空串=旧数据未采集。
 		cache_status TEXT NOT NULL DEFAULT '',
+		-- is_compact: 上下文自动压缩摘要请求标记(1=上下文压缩请求, 0=常规请求)。
+		is_compact INTEGER NOT NULL DEFAULT 0,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);`,
 		`CREATE INDEX IF NOT EXISTS idx_req_logs_user_mode ON request_logs(user_id, mode);`,
@@ -217,6 +219,8 @@ func runMigrations(db *sql.DB, dataDir string) error {
 	_, _ = db.Exec(`ALTER TABLE request_logs ADD COLUMN request_headers TEXT NOT NULL DEFAULT '';`)
 	// cache_status: 缓存命中标记(HIT/MISS/NONE), 幂等 ALTER, 旧数据默认空串(前端不渲染即视为未知)。
 	_, _ = db.Exec(`ALTER TABLE request_logs ADD COLUMN cache_status TEXT NOT NULL DEFAULT '';`)
+	// is_compact: 上下文自动压缩摘要请求标记(0=常规请求, 1=上下文压缩), 幂等 ALTER 兼容存量库。
+	_, _ = db.Exec(`ALTER TABLE request_logs ADD COLUMN is_compact INTEGER NOT NULL DEFAULT 0;`)
 	// benchmark_results: 存量数据库平滑升级, 补充 status_code 字段
 	_, _ = db.Exec(`ALTER TABLE benchmark_results ADD COLUMN status_code INTEGER NOT NULL DEFAULT 0;`)
 	// auto_trigger_tasks: 存量数据库平滑升级, 补充 account_models 字段 (各账号独立模型映射)

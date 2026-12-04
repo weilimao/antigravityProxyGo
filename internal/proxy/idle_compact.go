@@ -4,6 +4,7 @@ import (
 	"antigravity-proxy/internal/account"
 	"antigravity-proxy/internal/session"
 	"antigravity-proxy/internal/settings"
+	"antigravity-proxy/internal/stats"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -41,6 +42,9 @@ type IdleCompactor struct {
 	activityTracker  *session.ActivityTracker
 	accountMgr       *account.Manager
 	sessionRouter    *session.Router
+	statsTracker     *stats.Tracker
+	usageTracker     *stats.UsageTracker
+	errLogger        *stats.RetryErrorLogger
 	getStoredProject func(string) string
 	tokenRefresh     func(*account.Account) (string, error)
 	client           *http.Client
@@ -105,6 +109,18 @@ func (ic *IdleCompactor) SetHTTPClient(c *http.Client) {
 	}
 	ic.mu.Lock()
 	ic.client = c
+	ic.mu.Unlock()
+}
+
+// SetTelemetryTrackers 注入请求统计、用量统计与错误日志记录器，供摘要压缩请求写入请求日志并打标。
+func (ic *IdleCompactor) SetTelemetryTrackers(st *stats.Tracker, ut *stats.UsageTracker, el *stats.RetryErrorLogger) {
+	if ic == nil {
+		return
+	}
+	ic.mu.Lock()
+	ic.statsTracker = st
+	ic.usageTracker = ut
+	ic.errLogger = el
 	ic.mu.Unlock()
 }
 
@@ -365,6 +381,18 @@ func (ic *IdleCompactor) compactAndSaveAnchor(
 
 	older := workingContents[:splitIdx]
 	recent := workingContents[splitIdx:]
+
+	olderTokens := estimateContentsTokens(older)
+	workingTokens := estimateContentsTokens(workingContents)
+	if splitIdx <= 2 && isNativeCompactedContents(older) {
+		ic.logf("⏭️ [超时自动压缩] 会话 %s 前部仅余既往摘要，无需重复压缩，已原样透传", sessionKey)
+		return originalBody, false
+	}
+	if workingTokens > 0 && olderTokens*10 < workingTokens && olderTokens < 2000 {
+		ic.logf("⏭️ [超时自动压缩] 会话 %s 可压缩旧轮次仅约 %d/%d tokens（收益过低），已原样透传",
+			sessionKey, olderTokens, workingTokens)
+		return originalBody, false
+	}
 
 	summaryModel := strings.TrimSpace(cfg.SummaryModel)
 	if summaryModel == "" || strings.EqualFold(summaryModel, settings.IdleCompactSummaryModelFollowMain) {

@@ -106,6 +106,8 @@ type RequestLog struct {
 	// 由各池 record*Usage 从 upstreamReq(构造完成后)提取, 经 logCtx 透传落库;
 	// 空串表示客户端未开思考或上游无 reasoning_effort 概念, 前端不渲染后缀。
 	ReasoningEffort string `json:"reasoningEffort"`
+	// IsCompact 标记本次请求是否为代理侧上下文自动压缩发起的摘要请求。
+	IsCompact bool `json:"isCompact,omitempty"`
 }
 
 // RequestLogLite is the scalar-only projection of RequestLog sent on the
@@ -144,6 +146,8 @@ type RequestLogLite struct {
 	// ReasoningEffort 与 RequestLog.ReasoningEffort 同义, 轻量投影随之下行到 IPC 热路径,
 	// 供前端在请求日志「模型」列追加 (档) 后缀展示命中思考等级。空串 → 不渲染后缀。
 	ReasoningEffort string `json:"reasoningEffort"`
+	// IsCompact 与 RequestLog.IsCompact 同义, 轻量投影下行供前端渲染「上下文压缩」徽章。
+	IsCompact bool `json:"isCompact,omitempty"`
 }
 
 func toRequestLogLite(r *RequestLog) RequestLogLite {
@@ -168,6 +172,7 @@ func toRequestLogLite(r *RequestLog) RequestLogLite {
 		FirstByteMs:     r.FirstByteMs,
 		Family:          r.Family,
 		ReasoningEffort: r.ReasoningEffort,
+		IsCompact:       r.IsCompact,
 	}
 }
 

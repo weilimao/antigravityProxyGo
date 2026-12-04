@@ -29,6 +29,7 @@ let modalAccount: HTMLElement | null = null;
 let modalAccountWrapper: HTMLElement | null = null;
 let modalHitModel: HTMLElement | null = null;
 let modalHitModelWrapper: HTMLElement | null = null;
+let modalCompactWrapper: HTMLElement | null = null;
 let modalFirstByte: HTMLElement | null = null;
 let modalDuration: HTMLElement | null = null;
 let modalJsonArea: HTMLElement | null = null;
@@ -53,6 +54,7 @@ modalAccount = document.getElementById('modalAccount');
 modalAccountWrapper = document.getElementById('modalAccountWrapper');
 modalHitModel = document.getElementById('modalHitModel');
 modalHitModelWrapper = document.getElementById('modalHitModelWrapper');
+modalCompactWrapper = document.getElementById('modalCompactWrapper');
 modalFirstByte = document.getElementById('modalFirstByte');
 modalDuration = document.getElementById('modalDuration');
 modalJsonArea = document.getElementById('modalJsonArea');
@@ -147,6 +149,9 @@ export function showModal(log: any) {
         modalCost = document.getElementById('modalCost');
         modalAccount = document.getElementById('modalAccount');
         modalAccountWrapper = document.getElementById('modalAccountWrapper');
+        modalHitModel = document.getElementById('modalHitModel');
+        modalHitModelWrapper = document.getElementById('modalHitModelWrapper');
+        modalCompactWrapper = document.getElementById('modalCompactWrapper');
         modalFirstByte = document.getElementById('modalFirstByte');
         modalDuration = document.getElementById('modalDuration');
         modalJsonArea = document.getElementById('modalJsonArea');
@@ -179,6 +184,14 @@ export function showModal(log: any) {
         if (modalHitModel) modalHitModel.textContent = log.hitModel;
     } else {
         if (modalHitModelWrapper) modalHitModelWrapper.classList.add('hidden');
+    }
+
+    if (modalCompactWrapper) {
+        if (log.isCompact) {
+            modalCompactWrapper.classList.remove('hidden');
+        } else {
+            modalCompactWrapper.classList.add('hidden');
+        }
     }
 
     const inT = log.inTokens || 0;

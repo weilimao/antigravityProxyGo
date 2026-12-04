@@ -93,6 +93,9 @@ func (t *Tracker) mergeOrPrependLocked(reqLog *RequestLog) bool {
 				if existing.FirstByteMs <= 0 && reqLog.FirstByteMs > 0 {
 					existing.FirstByteMs = reqLog.FirstByteMs
 				}
+				if !existing.IsCompact && reqLog.IsCompact {
+					existing.IsCompact = true
+				}
 				return false
 			}
 		}
@@ -170,6 +173,7 @@ func (t *Tracker) AddRequestLog(reqLog *RequestLog) {
 			RequestBody:    requestBodyToDBString(rl.RequestBody),
 			RequestHeaders: requestBodyToDBString(rl.RequestHeaders),
 			CacheStatus:    rl.CacheStatus,
+			IsCompact:      rl.IsCompact,
 		}
 		_ = db.InsertRequestLog(dbItem)
 	}(reqLog, t.pricingMgr)
@@ -241,6 +245,7 @@ func (t *Tracker) AddRequestLogForFamily(reqLog *RequestLog) {
 			RequestBody:     requestBodyToDBString(rl.RequestBody),
 			RequestHeaders:  requestBodyToDBString(rl.RequestHeaders),
 			CacheStatus:     rl.CacheStatus,
+			IsCompact:       rl.IsCompact,
 		}
 		_ = db.InsertRequestLog(dbItem)
 	}(reqLog, t.pricingMgr)

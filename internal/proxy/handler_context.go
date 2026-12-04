@@ -273,10 +273,12 @@ func (sc *serveContext) maybeCompactAfterAccountSwitch(poolChannel string, picke
 	meta := IdleCompactRequestMeta{
 		TargetHost:         sc.targetHost,
 		InboundUserAgent:   sc.inboundUA,
+		InboundHeaders:     sc.r.Header.Clone(),
 		AccountSwitching:   true,
 		Channel:            poolChannel,
 		PreferredAccountID: picked.ID,
 		ExcludedAccountIDs: sc.excludedAccountIDs,
+		OnAccountRejected:  sc.markAccountExcluded,
 	}
 	if newBytes, compacted, summarized := ic.ProcessRequestDetailed(sc.r.Context(), sc.sessionKey, sc.currentModel, sourceBody, sc.targetPath, meta); compacted && len(newBytes) > 0 {
 		sc.bodyBytes = newBytes

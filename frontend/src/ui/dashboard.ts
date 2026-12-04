@@ -133,7 +133,8 @@ export function renderLogsTable() {
             (log.hitModel || '').toLowerCase().includes(q) ||
             (log.account || '').toLowerCase().includes(q) ||
             (log.sessionId || '').toLowerCase().includes(q) ||
-            (log.method || '').toLowerCase().includes(q);
+            (log.method || '').toLowerCase().includes(q) ||
+            (log.isCompact && ('上下文压缩'.includes(q) || 'compact'.includes(q)));
     });
 
     // Toggle clear search button

@@ -155,6 +155,25 @@ func TestRequestLogLite_ReasoningEffortProjection(t *testing.T) {
 	}
 }
 
+// TestRequestLogLite_IsCompactProjection 验证 RequestLog.IsCompact 经 toRequestLogLite 无损下行到前端热路径。
+func TestRequestLogLite_IsCompactProjection(t *testing.T) {
+	rl := &RequestLog{
+		ID:        "checkpoint/abc",
+		Timestamp: time.Now().Format("01/02 15:04:05"),
+		Model:     "gemini-3.5-flash-lite",
+		IsCompact: true,
+	}
+	lite := toRequestLogLite(rl)
+	if !lite.IsCompact {
+		t.Fatalf("toRequestLogLite lost IsCompact=true")
+	}
+	rlNormal := &RequestLog{ID: "agent/abc", Model: "gemini-4-hydrogen-high"}
+	liteNormal := toRequestLogLite(rlNormal)
+	if liteNormal.IsCompact {
+		t.Fatalf("toRequestLogLite unexpectedly set IsCompact=true for normal request")
+	}
+}
+
 // TestTrackNvidiaRequest_IndependentBucket 验证 NVIDIA 专用趋势桶与综合全局桶物理隔离:
 //  - TrackNvidiaRequest 仅累加 nvidiaTrends, 不进 trends, 也不动全局 stats;
 //  - 同时走一次 TrackRequest 验证综合桶独立累加, 两个桶各自计数、互不污染。

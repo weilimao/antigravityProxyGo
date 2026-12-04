@@ -1172,3 +1172,531 @@ func TestIdleAutoCompact_ToolChainSinglePureUserTurnFallback(t *testing.T) {
 		t.Fatalf("expected anchor reuse length %d+2=%d, got %d", len(envOut.contents), len(envOut.contents)+2, len(envOut2.contents))
 	}
 }
+
+func TestIdleAutoCompact_HeaderInheritanceJSONOrderAndPromptRole(t *testing.T) {
+	tempDir := t.TempDir()
+	accMgr := account.NewManager()
+	accMgr.Init(tempDir)
+	accMgr.SetPoolMode(true)
+	accMgr.AddAccount(&account.Account{
+		ID:              "acc-1",
+		Email:           "acc1@example.com",
+		Provider:        "antigravity",
+		AccessToken:     "ya29.secret-pool-token",
+		ProjectID:       "proj-real-1",
+		SupportedModels: []string{"gemini-3-pro", "gemini-2.5-flash"},
+		Enabled:         true,
+	})
+	cfgMgr := settings.NewManager()
+	cfgMgr.Init(tempDir)
+	_ = cfgMgr.SetIdleCompactConfig(settings.IdleCompactConfig{
+		Enabled:           true,
+		IdleThresholdSecs: 60,
+		MinContextTokens:  1000,
+		SummaryModel:      "gemini-2.5-flash",
+		KeepRecentTurns:   2,
+	})
+
+	sessionRouter := session.NewRouter()
+	sessionRouter.Init(tempDir)
+	activityTracker := session.NewActivityTracker()
+	activityTracker.Init(tempDir)
+	pricingMgr := pricing.NewManager()
+	pricingMgr.Init(tempDir)
+	statsTracker := stats.NewTracker(pricingMgr)
+
+	var summaryHeader http.Header
+	var summaryRawJSON string
+
+	transport := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(req.Body)
+		if strings.Contains(string(b), `"requestType":"checkpoint"`) {
+			summaryHeader = req.Header.Clone()
+			summaryRawJSON = string(b)
+			sseResp := `data: {"response":{"candidates":[{"content":{"parts":[{"text":"1. **Task Overview**\nSummary text"}]}}],"usageMetadata":{"promptTokenCount":1200,"candidatesTokenCount":45,"cachedContentTokenCount":300},"modelVersion":"gemini-2.5-flash-preview"}}` + "\n\ndata: [DONE]\n\n"
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseResp)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"main ok"}]}}],"usageMetadata":{"promptTokenCount":400,"candidatesTokenCount":12}}}` + "\n\n")),
+		}, nil
+	})
+
+	h := NewProxyHandler(
+		accMgr, sessionRouter, statsTracker, stats.NewUsageTracker(pricingMgr),
+		stats.NewRetryErrorLogger(), stats.NewPacketCapturer(nil, nil, func() bool { return false }),
+		func(s string) { t.Log(s) }, nil, nil, func(string, string) {}, func(string) string { return "" },
+		func() int { return 0 }, func() int { return 1 },
+		func() int64 { return 10 * 1024 * 1024 }, func() int { return 10 }, nil, nil,
+	)
+	h.SettingsMgr = cfgMgr
+	h.SetActivityTracker(activityTracker)
+	h.client = &http.Client{Transport: transport}
+
+	// 构造旧切片结尾刚好为 user 角色（奇数条 older），验证不再伪造 model:"Understood." 消息
+	var contents []map[string]interface{}
+	for i := 0; i < 3; i++ {
+		contents = append(contents,
+			map[string]interface{}{"role": "user", "parts": []map[string]string{{"text": fmt.Sprintf("U%d %s", i, strings.Repeat("ctx ", 350))}}},
+			map[string]interface{}{"role": "model", "parts": []map[string]string{{"text": fmt.Sprintf("M%d ok", i)}}},
+		)
+	}
+	// 加一个单独的 user，使 older 结尾角色为 user（recent 保留后 2 轮 = 4 条，前面剩 3 条: U0, M0, U1）
+	contents = append(contents,
+		map[string]interface{}{"role": "user", "parts": []map[string]string{{"text": "U3 final question"}}},
+		map[string]interface{}{"role": "model", "parts": []map[string]string{{"text": "M3 answer"}}},
+	)
+	payload := map[string]interface{}{
+		"project":     "favorable-synapse-ttvcb",
+		"requestId":   "agent/f1111111-2222-3333-4444-555555555555/1700000000000/tf111111-2222-3333-4444-555555555555/1",
+		"model":       "gemini-3-pro",
+		"requestType": "agent",
+		"request": map[string]interface{}{
+			"labels":   map[string]string{"cascade_id": "f1111111-2222-3333-4444-555555555555"},
+			"contents": contents,
+		},
+	}
+	rawBody, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse", bytes.NewReader(rawBody))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer ya29.client-token")
+	req.Header.Set("User-Agent", "antigravity/ide/2.38.0 (aidev_client; os_type=windows; arch=amd64)")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("X-Client-Device-Id", "dev-12345")
+	req.Header.Set("X-Antigravity-Req-ID", "leak-should-strip")
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if summaryHeader == nil {
+		t.Fatalf("expected summary request header captured")
+	}
+	if got := summaryHeader.Get("X-Client-Device-Id"); got != "dev-12345" {
+		t.Fatalf("expected client feature header X-Client-Device-Id inherited, got %q", got)
+	}
+	if got := summaryHeader.Get("Accept"); got != "text/event-stream" {
+		t.Fatalf("expected Accept header inherited, got %q", got)
+	}
+	if got := summaryHeader.Get("X-Antigravity-Req-ID"); got != "" {
+		t.Fatalf("expected internal header X-Antigravity-Req-ID stripped, got %q", got)
+	}
+	// 验证固定结构化 JSON 键序（project 在 requestId 之前，requestId 在 model 之前，request 在最后）
+	idxProj := strings.Index(summaryRawJSON, `"project":`)
+	idxReqID := strings.Index(summaryRawJSON, `"requestId":`)
+	idxModel := strings.Index(summaryRawJSON, `"model":`)
+	idxReq := strings.Index(summaryRawJSON, `"request":`)
+	if !(idxProj >= 0 && idxProj < idxReqID && idxReqID < idxModel && idxModel < idxReq) {
+		t.Fatalf("unexpected JSON key ordering in summary payload: proj=%d reqId=%d model=%d req=%d", idxProj, idxReqID, idxModel, idxReq)
+	}
+	// 验证无伪造 Understood 回复
+	if strings.Contains(summaryRawJSON, `"Understood."`) {
+		t.Fatalf("expected no synthetic Understood model message when older ends with user role")
+	}
+
+	// 验证请求日志已记录本条上下文压缩请求，且标记 IsCompact=true 且脱敏 Authorization
+	payloadData := statsTracker.GetPayload(nil)
+	liteLogs, _ := payloadData["requests"].([]stats.RequestLogLite)
+	var foundCompact *stats.RequestLogLite
+	for i := range liteLogs {
+		if liteLogs[i].IsCompact {
+			foundCompact = &liteLogs[i]
+			break
+		}
+	}
+	if foundCompact == nil {
+		t.Fatalf("expected a compact RequestLogLite entry with IsCompact=true in statsTracker, got %d logs", len(liteLogs))
+	}
+	if foundCompact.Model != "gemini-2.5-flash" || foundCompact.HitModel != "gemini-2.5-flash-preview" {
+		t.Fatalf("unexpected compact log models: model=%q hitModel=%q", foundCompact.Model, foundCompact.HitModel)
+	}
+	if foundCompact.InTokens != 1200 || foundCompact.OutTokens != 45 || foundCompact.CachedTokens != 300 {
+		t.Fatalf("unexpected compact log token usage: %+v", *foundCompact)
+	}
+	if foundCompact.Account != "acc1@example.com" || foundCompact.CacheStatus != "HIT" {
+		t.Fatalf("unexpected compact log account/cacheStatus: account=%q cache=%q", foundCompact.Account, foundCompact.CacheStatus)
+	}
+	reqBodyDetails, reqHeadersDetails := statsTracker.GetRequestDetails(foundCompact.ID)
+	if reqBodyDetails == nil || reqHeadersDetails == nil {
+		t.Fatalf("expected RequestLog details found by id %q", foundCompact.ID)
+	}
+	hdrMap, _ := reqHeadersDetails.(map[string]interface{})
+	if authVal, _ := hdrMap["Authorization"].(string); authVal != "Bearer ***" {
+		t.Fatalf("expected Authorization header masked in RequestLog, got %q", authVal)
+	}
+}
+
+func TestIdleAutoCompact_SameAccountAlignmentNoSplitBorrow(t *testing.T) {
+	tempDir := t.TempDir()
+	accMgr := account.NewManager()
+	accMgr.Init(tempDir)
+	accMgr.SetPoolMode(true)
+	// A 号支持主模型但不支持摘要模型；B 号支持摘要模型但不支持主模型 -> 不得借用 B 号摘要，应同号 A 回退主模型
+	accMgr.AddAccount(&account.Account{
+		ID:              "acc-a",
+		Email:           "a@example.com",
+		Provider:        "antigravity",
+		AccessToken:     "ya29.token-a",
+		ProjectID:       "proj-a",
+		SupportedModels: []string{"gemini-4-hydrogen-high"},
+		Enabled:         true,
+	})
+	accMgr.AddAccount(&account.Account{
+		ID:              "acc-b",
+		Email:           "b@example.com",
+		Provider:        "antigravity",
+		AccessToken:     "ya29.token-b",
+		ProjectID:       "proj-b",
+		SupportedModels: []string{"gemini-3.5-flash-lite"},
+		Enabled:         true,
+	})
+	cfgMgr := settings.NewManager()
+	cfgMgr.Init(tempDir)
+	_ = cfgMgr.SetIdleCompactConfig(settings.IdleCompactConfig{
+		Enabled:           true,
+		IdleThresholdSecs: 60,
+		MinContextTokens:  1000,
+		SummaryModel:      "gemini-3.5-flash-lite",
+		KeepRecentTurns:   2,
+	})
+
+	sessionRouter := session.NewRouter()
+	sessionRouter.Init(tempDir)
+	activityTracker := session.NewActivityTracker()
+	activityTracker.Init(tempDir)
+	pricingMgr := pricing.NewManager()
+	pricingMgr.Init(tempDir)
+
+	var summaryAuth, summaryModel, mainAuth string
+	transport := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(req.Body)
+		var parsed map[string]interface{}
+		_ = json.Unmarshal(b, &parsed)
+		if rt, _ := parsed["requestType"].(string); rt == "checkpoint" {
+			summaryAuth = req.Header.Get("Authorization")
+			summaryModel, _ = parsed["model"].(string)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"1. **Task Overview**\nAligned"}]}}]}}` + "\n\n")),
+			}, nil
+		}
+		mainAuth = req.Header.Get("Authorization")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}}` + "\n\n")),
+		}, nil
+	})
+
+	h := NewProxyHandler(
+		accMgr, sessionRouter, stats.NewTracker(pricingMgr), stats.NewUsageTracker(pricingMgr),
+		stats.NewRetryErrorLogger(), stats.NewPacketCapturer(nil, nil, func() bool { return false }),
+		func(s string) { t.Log(s) }, nil, nil, func(string, string) {}, func(string) string { return "" },
+		func() int { return 0 }, func() int { return 1 },
+		func() int64 { return 10 * 1024 * 1024 }, func() int { return 10 }, nil, nil,
+	)
+	h.SettingsMgr = cfgMgr
+	h.SetActivityTracker(activityTracker)
+	h.client = &http.Client{Transport: transport}
+
+	rawBody := buildTestConversationBody(6, strings.Repeat("hello ", 150), false)
+	// 将主模型改为 gemini-4-hydrogen-high
+	rawBody = bytes.ReplaceAll(rawBody, []byte(`"gemini-3-pro"`), []byte(`"gemini-4-hydrogen-high"`))
+	req := httptest.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse", bytes.NewReader(rawBody))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer ya29.client-token")
+	req.Header.Set("User-Agent", "antigravity/ide/2.38.0 (aidev_client; os_type=windows; arch=amd64)")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if summaryAuth != "Bearer ya29.token-a" || mainAuth != "Bearer ya29.token-a" {
+		t.Fatalf("expected same-account alignment on acc-a, got summaryAuth=%q mainAuth=%q", summaryAuth, mainAuth)
+	}
+	if summaryModel != "gemini-4-hydrogen-high" {
+		t.Fatalf("expected summary model fallback to main model gemini-4-hydrogen-high, got %q", summaryModel)
+	}
+}
+
+func TestIdleAutoCompact_Summary403TosIsolationAndExclude(t *testing.T) {
+	tempDir := t.TempDir()
+	accMgr := account.NewManager()
+	accMgr.Init(tempDir)
+	accMgr.SetPoolMode(true)
+	accMgr.AddAccount(&account.Account{
+		ID:          "acc-tos",
+		Email:       "tos@example.com",
+		Provider:    "antigravity",
+		AccessToken: "ya29.token-tos",
+		ProjectID:   "proj-tos",
+		Enabled:     true,
+	})
+	accMgr.AddAccount(&account.Account{
+		ID:          "acc-healthy",
+		Email:       "healthy@example.com",
+		Provider:    "antigravity",
+		AccessToken: "ya29.token-healthy",
+		ProjectID:   "proj-healthy",
+		Enabled:     true,
+	})
+	cfgMgr := settings.NewManager()
+	cfgMgr.Init(tempDir)
+	_ = cfgMgr.SetIdleCompactConfig(settings.IdleCompactConfig{
+		Enabled:           true,
+		IdleThresholdSecs: 60,
+		MinContextTokens:  1000,
+		SummaryModel:      "gemini-3.5-flash-lite",
+		KeepRecentTurns:   2,
+	})
+
+	sessionRouter := session.NewRouter()
+	sessionRouter.Init(tempDir)
+	// 先把会话绑定到 acc-tos
+	sessionRouter.GetOrAssignAccount("acc:ag:c1111111", []*account.Account{accMgr.GetAccountByID("acc-tos")}, nil)
+
+	activityTracker := session.NewActivityTracker()
+	activityTracker.Init(tempDir)
+	pricingMgr := pricing.NewManager()
+	pricingMgr.Init(tempDir)
+	statsTracker := stats.NewTracker(pricingMgr)
+
+	var mainAuth string
+	transport := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(req.Body)
+		var parsed map[string]interface{}
+		_ = json.Unmarshal(b, &parsed)
+		if rt, _ := parsed["requestType"].(string); rt == "checkpoint" {
+			if req.Header.Get("Authorization") == "Bearer ya29.token-tos" {
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":403,"message":"TOS_VIOLATION: account suspended"}}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"1. **Task Overview**\nHealthy failover summary"}]}}]}}` + "\n\n")),
+			}, nil
+		}
+		mainAuth = req.Header.Get("Authorization")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"main healthy"}]}}]}}` + "\n\n")),
+		}, nil
+	})
+
+	h := NewProxyHandler(
+		accMgr, sessionRouter, statsTracker, stats.NewUsageTracker(pricingMgr),
+		stats.NewRetryErrorLogger(), stats.NewPacketCapturer(nil, nil, func() bool { return false }),
+		func(s string) { t.Log(s) }, nil, nil, func(string, string) {}, func(string) string { return "" },
+		func() int { return 0 }, func() int { return 1 },
+		func() int64 { return 10 * 1024 * 1024 }, func() int { return 10 }, nil, nil,
+	)
+	h.SettingsMgr = cfgMgr
+	h.SetActivityTracker(activityTracker)
+	h.client = &http.Client{Transport: transport}
+
+	rawBody := buildTestConversationBody(6, strings.Repeat("hello ", 150), false)
+	req := httptest.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse", bytes.NewReader(rawBody))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer ya29.client-token")
+	req.Header.Set("User-Agent", "antigravity/ide/2.38.0 (aidev_client; os_type=windows; arch=amd64)")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after failing over from TOS account, got %d", rec.Code)
+	}
+	if accTos := accMgr.GetAccountByID("acc-tos"); accTos == nil || accTos.Enabled {
+		t.Fatalf("expected acc-tos disabled after 403 TOS_VIOLATION during summary")
+	}
+	if mainAuth != "Bearer ya29.token-healthy" {
+		t.Fatalf("expected main request excluded acc-tos and switched to acc-healthy, got %q", mainAuth)
+	}
+	// 验证失败的 403 摘要请求也被记入请求日志并带 IsCompact=true
+	payloadData := statsTracker.GetPayload(nil)
+	liteLogs, _ := payloadData["requests"].([]stats.RequestLogLite)
+	var foundErrCompact bool
+	for _, l := range liteLogs {
+		if l.IsCompact && l.StatusCode == http.StatusForbidden && l.Account == "tos@example.com" {
+			foundErrCompact = true
+			break
+		}
+	}
+	if !foundErrCompact {
+		t.Fatalf("expected failed 403 compact request recorded in statsTracker with IsCompact=true")
+	}
+}
+
+func TestIdleAutoCompact_Summary429CooldownAndSwitch(t *testing.T) {
+	tempDir := t.TempDir()
+	accMgr := account.NewManager()
+	accMgr.Init(tempDir)
+	accMgr.SetPoolMode(true)
+	accMgr.AddAccount(&account.Account{
+		ID:          "acc-429",
+		Email:       "429@example.com",
+		Provider:    "antigravity",
+		AccessToken: "ya29.token-429",
+		ProjectID:   "proj-429",
+		Enabled:     true,
+	})
+	accMgr.AddAccount(&account.Account{
+		ID:          "acc-ok",
+		Email:       "ok@example.com",
+		Provider:    "antigravity",
+		AccessToken: "ya29.token-ok",
+		ProjectID:   "proj-ok",
+		Enabled:     true,
+	})
+	cfgMgr := settings.NewManager()
+	cfgMgr.Init(tempDir)
+	_ = cfgMgr.SetIdleCompactConfig(settings.IdleCompactConfig{
+		Enabled:           true,
+		IdleThresholdSecs: 60,
+		MinContextTokens:  1000,
+		SummaryModel:      "gemini-3.5-flash-lite",
+		KeepRecentTurns:   2,
+	})
+
+	sessionRouter := session.NewRouter()
+	sessionRouter.Init(tempDir)
+	sessionRouter.GetOrAssignAccount("acc:ag:c1111111", []*account.Account{accMgr.GetAccountByID("acc-429")}, nil)
+
+	activityTracker := session.NewActivityTracker()
+	activityTracker.Init(tempDir)
+	pricingMgr := pricing.NewManager()
+	pricingMgr.Init(tempDir)
+
+	var mainAuth string
+	transport := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(req.Body)
+		var parsed map[string]interface{}
+		_ = json.Unmarshal(b, &parsed)
+		if rt, _ := parsed["requestType"].(string); rt == "checkpoint" {
+			if req.Header.Get("Authorization") == "Bearer ya29.token-429" {
+				return &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":429,"message":"RESOURCE_EXHAUSTED"}}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"parts":[{"text":"1. **Task Overview**\nRecovered summary"}]}}]}}` + "\n\n")),
+			}, nil
+		}
+		mainAuth = req.Header.Get("Authorization")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"main ok"}]}}]}}` + "\n\n")),
+		}, nil
+	})
+
+	h := NewProxyHandler(
+		accMgr, sessionRouter, stats.NewTracker(pricingMgr), stats.NewUsageTracker(pricingMgr),
+		stats.NewRetryErrorLogger(), stats.NewPacketCapturer(nil, nil, func() bool { return false }),
+		func(s string) { t.Log(s) }, nil, nil, func(string, string) {}, func(string) string { return "" },
+		func() int { return 0 }, func() int { return 1 },
+		func() int64 { return 10 * 1024 * 1024 }, func() int { return 10 }, nil, nil,
+	)
+	h.SettingsMgr = cfgMgr
+	h.SetActivityTracker(activityTracker)
+	h.client = &http.Client{Transport: transport}
+
+	rawBody := buildTestConversationBody(6, strings.Repeat("hello ", 150), false)
+	req := httptest.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse", bytes.NewReader(rawBody))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer ya29.client-token")
+	req.Header.Set("User-Agent", "antigravity/ide/2.38.0 (aidev_client; os_type=windows; arch=amd64)")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if acc429 := accMgr.GetAccountByID("acc-429"); acc429 == nil || acc429.CooldownUntil <= time.Now().UnixNano()/1e6 {
+		t.Fatalf("expected acc-429 put into cooldown after 429 during summary")
+	}
+	if mainAuth != "Bearer ya29.token-ok" {
+		t.Fatalf("expected main request excluded acc-429 and routed to acc-ok, got %q", mainAuth)
+	}
+}
+
+func TestIdleAutoCompact_LowGainSkipDebounce(t *testing.T) {
+	h, cfgMgr, tracker, _, lastUpstreamBody := newIdleCompactTestHarness(t)
+
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	tracker.SetNowFunc(func() time.Time { return now })
+	h.ensureIdleCompactor().SetNowFunc(func() time.Time { return now })
+
+	var summaryCalls int32
+	h.ensureIdleCompactor().SetSummaryCaller(func(ctx context.Context, sessionKey, summaryModel string, summaryContents []json.RawMessage) (string, error) {
+		atomic.AddInt32(&summaryCalls, 1)
+		return "1. **Task Overview**\nShould not run", nil
+	})
+
+	_ = cfgMgr.SetIdleCompactConfig(settings.IdleCompactConfig{
+		Enabled:           true,
+		IdleThresholdSecs: 60,
+		MinContextTokens:  1000,
+		SummaryModel:      settings.IdleCompactSummaryModelFollowMain,
+		KeepRecentTurns:   2,
+	})
+
+	// 1. 前部仅一条既有 <CONTEXT_SUMMARY> + 1 条 model 回复，后部保留轮次已经占绝大多数 token
+	payload := map[string]interface{}{
+		"project":     "favorable-synapse-ttvcb",
+		"requestId":   "agent/e1111111-2222-3333-4444-555555555555/1700000000000/te111111-2222-3333-4444-555555555555/1",
+		"model":       "gemini-3-pro",
+		"requestType": "agent",
+		"request": map[string]interface{}{
+			"labels": map[string]string{"cascade_id": "e1111111-2222-3333-4444-555555555555"},
+			"contents": []map[string]interface{}{
+				{"role": "user", "parts": []map[string]string{{"text": "<CONTEXT_SUMMARY>\nCompact prior summary"}}},
+				{"role": "model", "parts": []map[string]string{{"text": "Acknowledged."}}},
+				{"role": "user", "parts": []map[string]string{{"text": "Recent 1 " + strings.Repeat("work ", 300)}}},
+				{"role": "model", "parts": []map[string]string{{"text": "Recent 1 reply"}}},
+				{"role": "user", "parts": []map[string]string{{"text": "Recent 2 " + strings.Repeat("task ", 300)}}},
+				{"role": "model", "parts": []map[string]string{{"text": "Recent 2 reply"}}},
+			},
+		},
+	}
+	bodyBytes, _ := json.Marshal(payload)
+
+	req := httptest.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse", bytes.NewReader(bodyBytes))
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer ya29.client-token")
+	req.Header.Set("User-Agent", "antigravity/ide/2.38.0 (aidev_client; os_type=windows; arch=amd64)")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if atomic.LoadInt32(&summaryCalls) != 0 {
+		t.Fatalf("expected low-gain existing summary prefix skipped without calling summary model, got %d", summaryCalls)
+	}
+	envAfter, _ := parseContentsEnvelope(*lastUpstreamBody)
+	if len(envAfter.contents) != 6 {
+		t.Fatalf("expected original 6 contents passed through unchanged, got %d", len(envAfter.contents))
+	}
+}

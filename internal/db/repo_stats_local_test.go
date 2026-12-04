@@ -213,3 +213,38 @@ func TestUpsertLocalRequestLog(t *testing.T) {
 		t.Fatalf("重复迁移产生重复行: %d", cnt)
 	}
 }
+
+// TestQueryRecentLocalRequests_IsCompactRoundTrip 验证上下文压缩标记 is_compact 写入 SQLite 并通过回填完整还原。
+func TestQueryRecentLocalRequests_IsCompactRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	if err := InitDB(dir); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	defer func() {
+		CloseDB()
+		GlobalDB = nil
+	}()
+
+	normal := newLocalLog("req-normal", `{"normal":true}`)
+	normal.IsCompact = false
+	if err := InsertRequestLog(normal); err != nil {
+		t.Fatalf("InsertRequestLog(normal): %v", err)
+	}
+
+	compact := newLocalLog("req-compact", `{"requestType":"checkpoint"}`)
+	compact.IsCompact = true
+	if err := InsertRequestLog(compact); err != nil {
+		t.Fatalf("InsertRequestLog(compact): %v", err)
+	}
+
+	rows := QueryRecentLocalRequests(10)
+	if len(rows) != 2 {
+		t.Fatalf("期望回填 2 条, 实际 %d", len(rows))
+	}
+	if rows[0].ReqID != "req-compact" || !rows[0].IsCompact {
+		t.Fatalf("期望最新行 req-compact 保留 IsCompact=true, got req=%s compact=%v", rows[0].ReqID, rows[0].IsCompact)
+	}
+	if rows[1].ReqID != "req-normal" || rows[1].IsCompact {
+		t.Fatalf("期望常规行 req-normal IsCompact=false, got req=%s compact=%v", rows[1].ReqID, rows[1].IsCompact)
+	}
+}

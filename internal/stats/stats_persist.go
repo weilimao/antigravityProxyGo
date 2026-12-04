@@ -274,6 +274,7 @@ func (t *Tracker) migrateLegacyRequestsToDB(legacy []*RequestLog) {
 			RequestBody:     requestBodyToDBString(r.RequestBody),
 			RequestHeaders:  requestBodyToDBString(r.RequestHeaders),
 			CacheStatus:     r.CacheStatus,
+			IsCompact:       r.IsCompact,
 		}
 		if _, err := db.UpsertLocalRequestLog(item); err == nil {
 			migrated++
@@ -324,6 +325,7 @@ func (t *Tracker) recentRequestRingFromDB() []*RequestLog {
 			Family:          r.Family,
 			HitModel:        r.HitModel,
 			ReasoningEffort: r.ReasoningEffort,
+			IsCompact:       r.IsCompact,
 		})
 	}
 	return out
