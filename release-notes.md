@@ -1,3 +1,24 @@
+### v1.8.0 更新日志
+
+- **系统性内存占用治理与轻量化运行时（Memory Optimization，重点）**：
+  - **WebView2 V8 堆与遮挡回收真实透传**：引入本地可控 `third_party/go-webview2` 适配层，将 `AGP_WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 中的 `--js-flags="--max-old-space-size=128"` 与常规参数（如 `--disable-features=msSmartScreenProtection`）合并透传至 WebView2 环境，同时恢复 `CalculateNativeWinOcclusion` 原生窗口遮挡回收；
+  - **Go 运行时与内存归还收敛**：将 `debug.SetMemoryLimit` 下调至 `128 MiB`、`debug.SetGCPercent` 调整为 `50`，并在窗口可见且连续 2 分钟无统计变动时主动触发 `debug.FreeOSMemory()` 归还空闲堆内存给操作系统。
+
+- **统计推送增量瘦身与前端按需拉取**：
+  - **状态修订号 (`rev`) 短路广播**：`Tracker` 新增单调递增 `rev` 修订号，心跳监控仅在数据真实变更时推送 `stats-updated`，空闲期完全零 IPC 推送、零序列化；
+  - **剥离高频推送中的 `usage` 全量明细分片**：从 30 秒高频 `stats-updated` 载荷中移除体积膨胀的 `usage` 明细（约 500 KB+），新增 `usage:get` 按需 IPC 通道；前端仅在切入「使用详情」或切换至「模型统计 → 按账号」视图时按需拉取，切离「使用详情」与「抓包分析」后立即清空缓存释放 JS 对象。
+
+- **代理缓冲池复用、闲置连接清理与 SQLite 自动维护**：
+  - **请求体缓冲池复用**：代理接入层读取入站请求体启用 `sync.Pool` 分级复用（大于 256 KB 的超大载荷不回池），消除高并发转发下的大块 `[]byte` 频繁分配与 GC 抖动；
+  - **闲置账号隔离连接池周期淘汰**：为 `accountTransportPool` 与 `accountH2TransportPool` 补充原子活跃时间戳并每 5 分钟自动清理超过 15 分钟无流量的闲置账号连接池，在不破坏活跃账号 TLS/HTTP2 指纹隔离的前提下释放长驻连接与缓冲区；
+  - **SQLite 30 天过期日志分批裁剪与空间回收**：新增后台定期维护任务，按 30 天保留窗口分批清理过期 `request_logs` 明细与过期 `ocr_cache`，并结合 `wal_checkpoint(TRUNCATE)` 与按阈值触发的 `VACUUM` 持续控制 `antigravity.db` 体积。
+
+- **前端 DOM 复用与渲染功耗减负**：
+  - **分页事件委托与性能条签名短路**：主日志分页改用容器事件委托与 `DocumentFragment` 脏检查复用；模型性能条增加签名缓存跳过无变化时的全量 `innerHTML` 重建；
+  - **移除高开销模糊滤镜与后台轮播**：移除 `#memoryGlow` `<feGaussianBlur>` 软件模糊滤镜及组件高开销 `backdrop-blur`，并在页面隐藏或切换不可见时自动挂起 `AdCarousel` 轮播定时器。
+
+---
+
 ### v1.7.13 更新日志
 
 - **跨账号切换后按压缩阈值自动压缩（Account-Switch Auto-Compact，重点）**：
