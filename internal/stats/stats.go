@@ -200,6 +200,7 @@ type Tracker struct {
 	saveTimeoutLock sync.Mutex
 	pricingMgr      *pricing.Manager
 	onPayloadUpdate func()
+	rev             uint64
 }
 
 func NewTracker(pricingMgr *pricing.Manager) *Tracker {
@@ -212,6 +213,7 @@ func NewTracker(pricingMgr *pricing.Manager) *Tracker {
 		nvidiaTrends: make([]*HourlyTrend, 0),
 		requests:     make([]*RequestLog, 0),
 		pricingMgr:   pricingMgr,
+		rev:          1,
 	}
 }
 
@@ -311,6 +313,7 @@ func (t *Tracker) TrackRequest(modelName string, inTokens, outTokens, cachedToke
 
 	// 3. Update hourly trends
 	t.updateTrends(inTokens, outTokens, cachedTokens, cost, inputCost, outputCost, cachedCost)
+	t.rev++
 
 	// 4. Trigger async save
 	t.scheduleSave()
@@ -389,6 +392,7 @@ func (t *Tracker) TrackRequestForModel(modelName string, inTokens, outTokens, ca
 
 	// 3. Update hourly trends(综合趋势桶)
 	t.updateTrends(inTokens, outTokens, cachedTokens, cost, inputCost, outputCost, cachedCost)
+	t.rev++
 
 	// 4. Trigger async save
 	t.scheduleSave()
@@ -429,6 +433,7 @@ func (t *Tracker) TrackNvidiaRequest(modelName string, inTokens, outTokens, cach
 	cachedCost := math.Round((float64(cachedTokens)*rate.Cached/1000000.0)*1000000.0) / 1000000.0
 
 	t.updateNvidiaTrends(inTokens, outTokens, cachedTokens, cost, inputCost, outputCost, cachedCost)
+	t.rev++
 
 	// Trigger async save — nvidiaTrends 同样落盘 stats.json, 重启可恢复。
 	t.scheduleSave()
@@ -437,6 +442,7 @@ func (t *Tracker) TrackNvidiaRequest(modelName string, inTokens, outTokens, cach
 func (t *Tracker) TrackRetry(count int) {
 	t.Lock()
 	t.stats.TotalRetries += count
+	t.rev++
 	t.Unlock()
 
 	t.scheduleSave()
@@ -446,6 +452,7 @@ func (t *Tracker) TrackRetry(count int) {
 func (t *Tracker) TrackError(count int) {
 	t.Lock()
 	t.stats.TotalErrors += count
+	t.rev++
 	t.Unlock()
 
 	t.scheduleSave()

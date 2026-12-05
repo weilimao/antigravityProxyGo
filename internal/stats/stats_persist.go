@@ -24,11 +24,14 @@ import (
 //     "超过窗口的报文置空"语义不变(仅延后至多 5min)。
 const saveInterval = 10 * time.Second
 const requestBodyPruneInterval = 5 * time.Minute
+const dbMaintenanceInterval = 6 * time.Hour
+const dbRequestRetentionDays = 30
 
 var pruneOnce sync.Once
 
-// startRequestBodyPruner 启动独立低频剪枝:把 db.PruneLocalRequestBodies 从 SaveToDisk
-// 热路径解耦,周期由 3s 降为 5min,消除请求高峰下每 3s 的 WAL churn 与表扫描抖动。
+// startRequestBodyPruner 启动独立低频剪枝与数据库维护:
+// 1. 每 5min 清理超出 MaxRequestLogs 的老行报文列，避免 WAL churn；
+// 2. 启动 30s 后及每 6h 清理超 30 天的过期 request_logs 与 WAL/空闲页回收，抑制数据库长期膨胀。
 // sync.Once 幂等,程序生命周期内只启动一次。
 func startRequestBodyPruner() {
 	pruneOnce.Do(func() {
@@ -37,6 +40,18 @@ func startRequestBodyPruner() {
 			defer t.Stop()
 			for range t.C {
 				_ = db.PruneLocalRequestBodies(MaxRequestLogs)
+			}
+		}()
+
+		go func() {
+			// 延迟 30s 再执行首次维护，避开应用启动高峰期
+			time.Sleep(30 * time.Second)
+			_, _, _ = db.RunDatabaseMaintenance(dbRequestRetentionDays)
+
+			t := time.NewTicker(dbMaintenanceInterval)
+			defer t.Stop()
+			for range t.C {
+				_, _, _ = db.RunDatabaseMaintenance(dbRequestRetentionDays)
 			}
 		}()
 	})

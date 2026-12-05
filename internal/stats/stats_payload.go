@@ -71,13 +71,17 @@ func (t *Tracker) GetPayload(usagePayload interface{}) map[string]interface{} {
 		requestsCopy[i] = toRequestLogLite(req)
 	}
 
-	return map[string]interface{}{
+	res := map[string]interface{}{
+		"rev":          t.rev,
 		"stats":        statsCopy,
 		"trends":       trendsCopy,
 		"nvidiaTrends": nvidiaTrendsCopy,
 		"requests":     requestsCopy,
-		"usage":        usagePayload,
 	}
+	if usagePayload != nil {
+		res["usage"] = usagePayload
+	}
+	return res
 }
 
 func (t *Tracker) GetPayloadSimplified(usagePayload interface{}) map[string]interface{} {
@@ -116,12 +120,16 @@ func (t *Tracker) GetPayloadSimplified(usagePayload interface{}) map[string]inte
 		requestsCopy[i] = toRequestLogLite(req)
 	}
 
-	return map[string]interface{}{
+	res := map[string]interface{}{
+		"rev":      t.rev,
 		"stats":    statsCopy,
 		"trends":   nil, // Omit trends to optimize memory/IPC overhead
 		"requests": requestsCopy,
-		"usage":    usagePayload,
 	}
+	if usagePayload != nil {
+		res["usage"] = usagePayload
+	}
+	return res
 }
 
 // GetRequestDetails returns the (truncated) requestBody and requestHeaders for

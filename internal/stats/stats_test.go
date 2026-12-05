@@ -523,4 +523,41 @@ func TestTrackRequest_ZeroCacheExcludedFromDenominator(t *testing.T) {
 	}
 }
 
+func TestTracker_RevisionAndPayloadSlim(t *testing.T) {
+	pm := pricing.NewManager()
+	tracker := NewTracker(pm)
+	tracker.persistPath = ""
+
+	initialRev := tracker.GetRev()
+	if initialRev == 0 {
+		t.Fatalf("expected initial rev > 0, got %d", initialRev)
+	}
+
+	tracker.TrackRequest("gemini-2.5-flash", 100, 50, 20)
+	afterReqRev := tracker.GetRev()
+	if afterReqRev != initialRev+1 {
+		t.Fatalf("expected rev to increment after TrackRequest: got %d, want %d", afterReqRev, initialRev+1)
+	}
+
+	tracker.TrackRetry(1)
+	if got := tracker.GetRev(); got != afterReqRev+1 {
+		t.Fatalf("expected rev to increment after TrackRetry: got %d, want %d", got, afterReqRev+1)
+	}
+
+	payload := tracker.GetPayload(nil)
+	if payload["rev"] != tracker.GetRev() {
+		t.Fatalf("expected payload rev=%d, got %v", tracker.GetRev(), payload["rev"])
+	}
+	if _, hasUsage := payload["usage"]; hasUsage {
+		t.Fatalf("expected nil usagePayload to be omitted from payload map")
+	}
+
+	slim := tracker.GetPayloadSimplified(nil)
+	if slim["rev"] != tracker.GetRev() {
+		t.Fatalf("expected simplified payload rev=%d, got %v", tracker.GetRev(), slim["rev"])
+	}
+	if _, hasUsage := slim["usage"]; hasUsage {
+		t.Fatalf("expected nil usagePayload to be omitted from simplified payload map")
+	}
+}
 

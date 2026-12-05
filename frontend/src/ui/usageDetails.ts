@@ -37,6 +37,14 @@ const TAB_TONE: Record<string, string> = {
     direct: 'slate',
 };
 
+export function clearUsageData() {
+    currentUsageData = null;
+    const panel = document.getElementById(PANEL_ID);
+    if (panel) {
+        panel.innerHTML = '';
+    }
+}
+
 export function escapeHtml(value: any): string {
     return String(value == null ? '' : value)
         .replace(/&/g, '&amp;')

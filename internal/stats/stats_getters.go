@@ -2,6 +2,13 @@ package stats
 
 // 只读 getter 簇：从 stats.go 抽离（同包）。
 
+// GetRev 返回统计跟踪器单调递增的修订版本号, 供后台心跳跳过无变化的 stats-updated 广播。
+func (t *Tracker) GetRev() uint64 {
+	t.RLock()
+	defer t.RUnlock()
+	return t.rev
+}
+
 
 // GetTotalRetries 轻量级读取，避免 GetPayload 的全量深拷贝
 func (t *Tracker) GetTotalRetries() int {

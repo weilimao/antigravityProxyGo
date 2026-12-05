@@ -3,6 +3,7 @@ package main
 import (
 	"antigravity-proxy/internal/corelog"
 	"antigravity-proxy/internal/db"
+	"antigravity-proxy/internal/netutil"
 	"antigravity-proxy/internal/stats"
 	"context"
 	"runtime"
@@ -21,27 +22,63 @@ func (a *App) startMemoryMonitor(ctx context.Context) {
 	a.emitMemoryStats()
 
 	trendCounter := 0
+	transportPruneCounter := 0
+	var lastCheckedRev uint64
+	var lastFullEmittedRev uint64
+	if a.statsTracker != nil {
+		lastCheckedRev = a.statsTracker.GetRev()
+		lastFullEmittedRev = lastCheckedRev
+	}
+	lastActiveTime := time.Now()
+	lastIdleFreeTime := time.Now()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if a.IsWindowVisibleAndActive() {
+			var currentRev uint64
+			if a.statsTracker != nil {
+				currentRev = a.statsTracker.GetRev()
+			}
+			if currentRev != lastCheckedRev {
+				lastCheckedRev = currentRev
+				lastActiveTime = time.Now()
+			}
+
+			visible := a.IsWindowVisibleAndActive()
+			if visible {
 				a.emitMemoryStats()
 			}
 
 			trendCounter++
 			if trendCounter >= 3 { // 3 * 10s = 30s
 				trendCounter = 0
-				if a.IsWindowVisibleAndActive() {
-					a.emitEvent("stats-updated", a.getStatsPayload(false))
+				isRemote := a.remoteRelay != nil && a.remoteRelay.GetConfig().Connected
+				if visible {
+					// 本地模式仅在统计修订号发生变更时才推送完整 stats-updated，避免空闲期反复 ExecuteScript 分配；
+					// 远端模式统计在服务端发生，保持 30s 周期同步。
+					if isRemote || currentRev != lastFullEmittedRev {
+						a.emitEvent("stats-updated", a.getStatsPayload(false))
+						lastFullEmittedRev = currentRev
+					}
+					// 窗口可见但连续 2 分钟无任何请求变更时，温和归还 Go 闲置堆页，抑制内存缓慢上涨。
+					if time.Since(lastActiveTime) >= 2*time.Minute && time.Since(lastIdleFreeTime) >= 2*time.Minute {
+						debug.FreeOSMemory()
+						lastIdleFreeTime = time.Now()
+					}
 				}
-				// 仅后台/挂机态修剪: 窗口不可见或最小化后台挂机时, 安全归还 Go 引擎未占用的物理内存页。
+				// 后台/挂机态修剪: 窗口不可见或最小化后台挂机时, 安全归还 Go 引擎未占用的物理内存页。
 				// 已在 TrimProcessWorkingSet 内部隔离 WebView2 进程树, 避免对 Chromium 渲染器施加 EmptyWorkingSet 导致崩溃。
-				if !a.IsWindowVisibleAndActive() && !a.IsQuitting() {
+				if !visible && !a.IsQuitting() {
 					stats.TrimProcessWorkingSet()
 					debug.FreeOSMemory()
+				}
+
+				transportPruneCounter++
+				if transportPruneCounter >= 10 { // 10 * 30s = 5min
+					transportPruneCounter = 0
+					netutil.PruneIdleAccountTransports(15 * time.Minute)
 				}
 			}
 		}
@@ -73,14 +110,8 @@ func (a *App) emitMemoryStats() {
 	a.emitEvent("memory-stats-updated", payload)
 }
 
-// getStatsPayload 获取隔离或原生的统计载荷快照
+// getStatsPayload 获取隔离或原生的统计载荷快照（已剥离 500KB+ usage 载荷，改为 usage:get 按需拉取）
 func (a *App) getStatsPayload(simplified bool) map[string]interface{} {
-	// Skip the heavy usage deep-copy on the 1s hot path; usage data is only
-	// sent on the 60s heartbeat (simplified=false) and explicit get-state.
-	var usagePayload interface{}
-	if !simplified {
-		usagePayload = a.usageTracker.GetPayload()
-	}
 	if a.remoteRelay != nil && a.remoteRelay.GetConfig().Connected {
 		cfg := a.remoteRelay.GetConfig()
 
@@ -204,13 +235,12 @@ func (a *App) getStatsPayload(simplified bool) map[string]interface{} {
 			"trends":       trends,
 			"nvidiaTrends": []*stats.HourlyTrend{},
 			"requests":     requests,
-			"usage":        usagePayload,
 		}
 	}
 
 	// 本地模式或者远端获取失败时，保持完全的原生本地快照
 	if simplified {
-		return a.statsTracker.GetPayloadSimplified(usagePayload)
+		return a.statsTracker.GetPayloadSimplified(nil)
 	}
-	return a.statsTracker.GetPayload(usagePayload)
+	return a.statsTracker.GetPayload(nil)
 }

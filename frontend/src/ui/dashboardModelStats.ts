@@ -298,8 +298,24 @@ export function switchStatDimension(dimension: 'model' | 'account'): void {
         }
         if (btnTopModels) btnTopModels.classList.add('hidden');
 
-        const accountsData = state.filteredAccountStats || (state.statsData?.usage?.accounts) || (state.usageData?.accounts) || {};
-        renderAccountsTable(accountsData);
+        const accountsData = state.filteredAccountStats || (state.statsData?.usage?.accounts) || (state.usageData?.accounts) || null;
+        if (accountsData) {
+            renderAccountsTable(accountsData);
+        } else if (state.currentModelRange === 'all') {
+            renderAccountsTable({});
+            ipcRenderer.invoke('usage:get').then((res) => {
+                if (res && res.accounts) {
+                    state.usageData = res;
+                    if (state.currentStatDimension === 'account' && state.currentModelRange === 'all') {
+                        renderAccountsTable(res.accounts);
+                    }
+                }
+            }).catch((err) => {
+                console.error('[Dashboard] on-demand usage:get failed:', err);
+            });
+        } else {
+            renderAccountsTable({});
+        }
     } else {
         if (accountsContainer) accountsContainer.classList.add('hidden');
         if (modelsContainer) modelsContainer.classList.remove('hidden');
@@ -358,10 +374,23 @@ export function initModelRangeFilter(): void {
             state.filteredAccountStats = null;
             if (state.statsData) {
                 renderModelsTable(state.statsData);
-                const allAccounts = (state.statsData && state.statsData.usage && state.statsData.usage.accounts)
-                    ? state.statsData.usage.accounts
-                    : (state.usageData ? state.usageData.accounts : {});
-                renderAccountsTable(allAccounts);
+                if (state.currentStatDimension === 'account') {
+                    const cachedAccounts = (state.statsData.usage && state.statsData.usage.accounts)
+                        ? state.statsData.usage.accounts
+                        : (state.usageData ? state.usageData.accounts : null);
+                    if (cachedAccounts) {
+                        renderAccountsTable(cachedAccounts);
+                    } else {
+                        const usageRes = await ipcRenderer.invoke('usage:get');
+                        if (state.currentModelRange !== 'all') return;
+                        if (usageRes && usageRes.accounts) {
+                            state.usageData = usageRes;
+                            renderAccountsTable(usageRes.accounts);
+                        } else {
+                            renderAccountsTable({});
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -411,7 +440,12 @@ export function initModelRangeFilter(): void {
         state.filteredAccountStats = null;
         if (state.statsData) {
             renderModelsTable(state.statsData);
-            renderAccountsTable(state.statsData.usage?.accounts || {});
+            if (state.currentStatDimension === 'account') {
+                const cachedAccounts = state.statsData.usage?.accounts || state.usageData?.accounts;
+                if (cachedAccounts) {
+                    renderAccountsTable(cachedAccounts);
+                }
+            }
         } else {
             applyRange('all');
         }

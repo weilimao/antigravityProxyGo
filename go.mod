@@ -84,4 +84,6 @@ require (
 	modernc.org/sqlite v1.53.0 // indirect
 )
 
+replace github.com/wailsapp/go-webview2 => ./third_party/go-webview2
+
 // replace github.com/wailsapp/wails/v2 v2.12.0 => C:\Users\韦礼貌\go\pkg\mod

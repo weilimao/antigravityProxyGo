@@ -148,16 +148,9 @@
 <mask id="memoryAreaMask">
 <rect x="0" y="0" width="200" height="45" fill="url(#memoryAreaMaskGrad)"></rect>
 </mask>
-<filter height="140%" id="memoryGlow" width="140%" x="-20%" y="-20%">
-<feGaussianBlur result="blur" stdDeviation="1.2"></feGaussianBlur>
-<feMerge>
-<feMergeNode in="blur"></feMergeNode>
-<feMergeNode in="SourceGraphic"></feMergeNode>
-</feMerge>
-</filter>
 </defs>
 <path d="" fill="url(#gradMemory)" id="memoryChartArea" mask="url(#memoryAreaMask)"></path>
-<path d="" fill="none" filter="url(#memoryGlow)" id="memoryChartPath" stroke="url(#memoryLineGrad)" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5"></path>
+<path d="" fill="none" id="memoryChartPath" stroke="url(#memoryLineGrad)" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5"></path>
 <circle cx="-10" cy="-10" fill="#ffffff" id="memoryChartDot" r="3" stroke="#a855f7" stroke-width="1.5" style="transition: cx 0.2s, cy 0.2s;"></circle>
 </svg>
 </div>

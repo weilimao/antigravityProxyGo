@@ -96,11 +96,12 @@ function ttfbClassFor(ms: number): string {
     return 'text-slate-700 dark:text-slate-300';
 }
 
+let lastPerfSig = '';
+
 /**
  * renderModelPerfBar: 把聚合结果渲染到 #modelPerfBar 容器。
  * 容器不存在则静默返回(防卸载时崩溃);空数据时显示一行 empty 提示。
- * 每次调用全量重建 innerHTML —— 数据量 ≤150, 重建成本可忽略,
- * 换来的是渲染分支极少、无 slot 池/无跨渲染脏态。
+ * 通过签名脏检查跳过无变化时的 innerHTML 全量重建，消除每秒冗余 DOM 分配。
  */
 export function renderModelPerfBar(logs: any[]): void {
     const container = document.getElementById('modelPerfBar');
@@ -108,13 +109,21 @@ export function renderModelPerfBar(logs: any[]): void {
 
     const dict: any = (i18n as any)[state.currentLanguage] || {};
     const isZh = state.currentLanguage === 'zh';
-    const entries = computeModelPerf(logs);
 
     // 仅在请求日志 tab 激活时显示; 模型统计 / 计费配置 tab 下隐藏
     const logsContent = document.getElementById('logsContent');
     const logsVisible = !!(logsContent && !logsContent.classList.contains('hidden'));
     container.style.display = logsVisible ? '' : 'none';
     if (!logsVisible) return;
+
+    const entries = computeModelPerf(logs);
+    const sig = `${state.currentLanguage}|${logs.length}|` + entries
+        .map(e => `${e.model}:${e.count}:${Math.round(e.avgFirstByteMs)}:${Math.round(e.avgDurationMs)}`)
+        .join(',');
+    if (sig === lastPerfSig && container.childElementCount > 0) {
+        return;
+    }
+    lastPerfSig = sig;
 
     if (entries.length === 0) {
         const emptyText = dict.modelPerfEmpty || (isZh ? '暂无数据' : 'No data');

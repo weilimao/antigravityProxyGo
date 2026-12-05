@@ -23,6 +23,7 @@ import { refreshRelayPackages, refreshRelayUsers } from './relayController';
 import { deactivateSettings } from './settingsController';
 import { refreshOtherGroupSelectI18n } from './otherAccountModal';
 import { refreshNvidiaPreferredSourceI18n } from './nvidiaPreferredShuttle';
+import { clearPacketsViewCache } from './packetsController';
 
 // DOM Elements
 let html: HTMLElement;
@@ -93,6 +94,37 @@ let valShowingText: HTMLElement | null;
 let paginationControls: HTMLElement | null;
 
 let lastStatsUpdatedSig = '';
+let lastPaginationSig = '';
+let usageFetchPromise: Promise<any> | null = null;
+let lastUsageFetchTs = 0;
+let usagePollTimer: any = null;
+
+async function loadUsageDataOnDemand(force = false): Promise<any> {
+    if (!force && state.usageData && Date.now() - lastUsageFetchTs < 30000) {
+        return state.usageData;
+    }
+    if (!usageFetchPromise) {
+        usageFetchPromise = ipcRenderer.invoke('usage:get')
+            .then((res) => {
+                if (res && typeof res === 'object') {
+                    state.usageData = res;
+                    lastUsageFetchTs = Date.now();
+                }
+                return res;
+            })
+            .finally(() => {
+                usageFetchPromise = null;
+            });
+    }
+    return usageFetchPromise;
+}
+
+function stopUsagePolling() {
+    if (usagePollTimer) {
+        clearInterval(usagePollTimer);
+        usagePollTimer = null;
+    }
+}
 
 
 
@@ -237,48 +269,62 @@ export function renderLogsTable() {
         }
     }
 
-    // Render Pagination Controls
+    // Render Pagination Controls (delegated listener + dirty-check to avoid per-tick DOM/closure churn)
     paginationControls = document.getElementById('paginationControls');
     if (!paginationControls) return;
-    paginationControls.innerHTML = '';
-
-    const addBtn = (label: string, pageNum: number, isActive = false, isDisabled = false) => {
-        const btn = document.createElement('button');
-        btn.className = `px-2.5 py-1 border border-outline-variant/60 rounded text-[12px] transition-colors ${isActive ? 'bg-primary text-white border-primary dark:bg-primary-container dark:border-primary-container' : 'bg-white dark:bg-[#1a1f30] text-on-surface dark:text-white hover:bg-slate-50 dark:hover:bg-white/5'
-            } ${isDisabled ? 'opacity-40 cursor-not-allowed' : ''}`;
-        btn.textContent = label;
-        if (!isDisabled) {
-            btn.addEventListener('click', () => {
+    if (!paginationControls.dataset.delegated) {
+        paginationControls.dataset.delegated = 'true';
+        paginationControls.addEventListener('click', (e: Event) => {
+            const btn = (e.target as HTMLElement | null)?.closest('button[data-page]') as HTMLButtonElement | null;
+            if (!btn || btn.disabled) return;
+            const pageNum = Number(btn.getAttribute('data-page'));
+            if (pageNum && pageNum !== state.currentPage) {
                 state.currentPage = pageNum;
                 renderLogsTable();
-            });
-        } else {
-            btn.disabled = true;
+            }
+        });
+    }
+
+    const pagSig = `${state.currentLanguage}|${state.currentPage}|${totalPages}`;
+    if (pagSig !== lastPaginationSig) {
+        lastPaginationSig = pagSig;
+        const frag = document.createDocumentFragment();
+        const addBtn = (label: string, pageNum: number, isActive = false, isDisabled = false) => {
+            const btn = document.createElement('button');
+            btn.className = `px-2.5 py-1 border border-outline-variant/60 rounded text-[12px] transition-colors ${isActive ? 'bg-primary text-white border-primary dark:bg-primary-container dark:border-primary-container' : 'bg-white dark:bg-[#1a1f30] text-on-surface dark:text-white hover:bg-slate-50 dark:hover:bg-white/5'
+                } ${isDisabled ? 'opacity-40 cursor-not-allowed' : ''}`;
+            btn.textContent = label;
+            if (isDisabled) {
+                btn.disabled = true;
+            } else {
+                btn.setAttribute('data-page', String(pageNum));
+            }
+            frag.appendChild(btn);
+        };
+
+        addBtn(state.currentLanguage === 'zh' ? '上一页' : 'Prev', state.currentPage - 1, false, state.currentPage === 1);
+
+        let startPage = Math.max(1, state.currentPage - 1);
+        let endPage = Math.min(totalPages, startPage + 2);
+        if (endPage - startPage < 2) {
+            startPage = Math.max(1, endPage - 2);
         }
-        paginationControls!.appendChild(btn);
-    };
 
-    addBtn(state.currentLanguage === 'zh' ? '上一页' : 'Prev', state.currentPage - 1, false, state.currentPage === 1);
+        for (let p = startPage; p <= endPage; p++) {
+            addBtn(p.toString(), p, p === state.currentPage);
+        }
 
-    let startPage = Math.max(1, state.currentPage - 1);
-    let endPage = Math.min(totalPages, startPage + 2);
-    if (endPage - startPage < 2) {
-        startPage = Math.max(1, endPage - 2);
+        if (endPage < totalPages) {
+            const span = document.createElement('span');
+            span.className = 'px-1 text-outline align-bottom';
+            span.textContent = '...';
+            frag.appendChild(span);
+            addBtn(totalPages.toString(), totalPages);
+        }
+
+        addBtn(state.currentLanguage === 'zh' ? '下一页' : 'Next', state.currentPage + 1, false, state.currentPage === totalPages);
+        paginationControls.replaceChildren(frag);
     }
-
-    for (let p = startPage; p <= endPage; p++) {
-        addBtn(p.toString(), p, p === state.currentPage);
-    }
-
-    if (endPage < totalPages) {
-        const span = document.createElement('span');
-        span.className = 'px-1 text-outline align-bottom';
-        span.textContent = '...';
-        paginationControls.appendChild(span);
-        addBtn(totalPages.toString(), totalPages);
-    }
-
-    addBtn(state.currentLanguage === 'zh' ? '下一页' : 'Next', state.currentPage + 1, false, state.currentPage === totalPages);
 
     // 顶部「按模型聚合性能统计」条: 基于与表格一致的 filtered 列表(search/状态过滤已生效),
     // 不使用 mergeRetryRows 折叠 —— 客户端多次独立 HTTP 请求在性能统计上仍是多次真实事件。
@@ -500,7 +546,19 @@ export function requestCertStatus() {
 
 // Global page tab-switching router
 export function switchView(viewName: string) {
+    const prevView = state.activeView;
     state.activeView = viewName;
+    if (prevView === 'packets' && viewName !== 'packets') {
+        clearPacketsViewCache();
+    }
+    if (viewName !== 'usage') {
+        stopUsagePolling();
+        if (prevView === 'usage') {
+            state.usageData = null;
+            lastUsageFetchTs = 0;
+            usageDetails.clearUsageData();
+        }
+    }
     // Handle OTP timer and settings update natively if needed
     if (viewName === 'otp') {
         startOtpTimer();
@@ -540,6 +598,23 @@ export function switchView(viewName: string) {
         if (state.usageData) {
             usageDetails.render(state.usageData);
         }
+        loadUsageDataOnDemand(true).then((data) => {
+            if (data && state.activeView === 'usage') {
+                usageDetails.render(data);
+            }
+        }).catch((err) => {
+            console.error('[Dashboard] Failed to load usage details:', err);
+        });
+        stopUsagePolling();
+        usagePollTimer = setInterval(() => {
+            if (state.activeView === 'usage' && document.visibilityState === 'visible') {
+                loadUsageDataOnDemand(true).then((data) => {
+                    if (data && state.activeView === 'usage') {
+                        usageDetails.render(data);
+                    }
+                }).catch(() => {});
+            }
+        }, 30000);
     }
 
     renderActiveView();
@@ -758,23 +833,23 @@ export function initDashboardEvents() {
     ipcRenderer.on('stats-updated', (event: any, payload: any) => {
         if (!payload) return;
 
-        const { stats, trends, nvidiaTrends, requests, usage } = payload;
+        const { rev, stats, trends, nvidiaTrends, requests, usage } = payload;
 
-        // Construct current payload signature for dirty-checking
-        // poolsSig 纳入: Pools 子聚合(号池/组命中率分子分母)变化时强制重画命中率卡片,
-        // 否则各池新增 token 时 sig 不变会被短路, 卡片停在旧数值。
-        const poolsSig = stats && stats.pools ? JSON.stringify(stats.pools) : '';
-        const statsSig = stats ? `${stats.totalRequests}_${stats.totalErrors}_${stats.totalRetries}_${stats.totalInputTokens}_${stats.totalOutputTokens}_${stats.totalCachedTokens}_${stats.totalCacheEligibleInputTokens || 0}_${stats.totalCost}_${poolsSig}` : '';
-        const trendsLen = trends ? trends.length : 0;
-        // nvidiaTrendsLen 纳入 sig: NVIDIA 号池桶有新数据时强制通过 renderActiveView 重画,
-        // 否则 sig 不变会被短路, 导致「NVIDIA」Tab 曲线不更新。
-        const nvidiaTrendsLen = nvidiaTrends ? nvidiaTrends.length : 0;
-        const nvLast = (nvidiaTrends && nvidiaTrends.length > 0) ? `${nvidiaTrends[nvidiaTrends.length - 1].time}_${nvidiaTrends[nvidiaTrends.length - 1].requests}_${nvidiaTrends[nvidiaTrends.length - 1].input}` : '';
-        const lastReqSig = (requests && requests.length > 0) ? `${requests[0].timestamp}_${requests[0].statusCode}_${requests[0].cost}` : '';
-        const reqsLen = requests ? requests.length : 0;
-        const usageSig = usage ? JSON.stringify(usage) : '';
+        // 优先使用后端单调递增修订号 rev + 是否含 trends 做 O(1) 脏检查，避免每次对重型对象 JSON.stringify
+        let currentSig: string;
+        if (typeof rev === 'number') {
+            const hasTrends = trends !== undefined && trends !== null ? 1 : 0;
+            currentSig = `rev=${rev}|t=${hasTrends}`;
+        } else {
+            const statsSig = stats ? `${stats.totalRequests}_${stats.totalErrors}_${stats.totalRetries}_${stats.totalInputTokens}_${stats.totalOutputTokens}_${stats.totalCachedTokens}_${stats.totalCacheEligibleInputTokens || 0}_${stats.totalCost}` : '';
+            const trendsLen = trends ? trends.length : 0;
+            const nvidiaTrendsLen = nvidiaTrends ? nvidiaTrends.length : 0;
+            const nvLast = (nvidiaTrends && nvidiaTrends.length > 0) ? `${nvidiaTrends[nvidiaTrends.length - 1].time}_${nvidiaTrends[nvidiaTrends.length - 1].requests}_${nvidiaTrends[nvidiaTrends.length - 1].input}` : '';
+            const lastReqSig = (requests && requests.length > 0) ? `${requests[0].timestamp}_${requests[0].statusCode}_${requests[0].cost}` : '';
+            const reqsLen = requests ? requests.length : 0;
+            currentSig = `${statsSig}|${trendsLen}|nv=${nvidiaTrendsLen}_${nvLast}|${reqsLen}_${lastReqSig}`;
+        }
 
-        const currentSig = `${statsSig}|${trendsLen}|nv=${nvidiaTrendsLen}_${nvLast}|${reqsLen}_${lastReqSig}|${usageSig}`;
         if (currentSig === lastStatsUpdatedSig) {
             return; // Skip rendering if no relevant metrics have changed
         }
@@ -874,8 +949,16 @@ export function renderActiveView() {
                 if (state.currentModelRange === 'all' || !state.filteredAccountStats) {
                     const allAccounts = (state.statsData && state.statsData.usage && state.statsData.usage.accounts)
                         ? state.statsData.usage.accounts
-                        : (state.usageData ? state.usageData.accounts : {});
-                    renderAccountsTable(allAccounts);
+                        : (state.usageData ? state.usageData.accounts : null);
+                    if (allAccounts) {
+                        renderAccountsTable(allAccounts);
+                    } else {
+                        loadUsageDataOnDemand(false).then((data) => {
+                            if (data && data.accounts && state.activeView === 'dashboard' && state.activeTab === 'models' && state.currentStatDimension === 'account' && state.currentModelRange === 'all') {
+                                renderAccountsTable(data.accounts);
+                            }
+                        }).catch(() => {});
+                    }
                 } else {
                     renderAccountsTable(state.filteredAccountStats);
                 }

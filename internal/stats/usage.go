@@ -352,6 +352,8 @@ func (u *UsageTracker) GetNvidiaModelAggregates() []ModelAggregate {
 }
 
 func (u *UsageTracker) GetPayload() interface{} {
+	u.RLock()
+	defer u.RUnlock()
 
 	mergeTokenStats := func(dest *TokenStats, src TokenStats) {
 		dest.RequestCount += src.RequestCount

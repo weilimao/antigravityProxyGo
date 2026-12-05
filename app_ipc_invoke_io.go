@@ -141,6 +141,20 @@ func (a *App) handleIOInvokeIPC(channel string, args []interface{}) (string, boo
 		a.dialogSvc.RevealFile(filePath)
 		return marshalResponse(true)
 
+	case "usage:get":
+		// 按需拉取全量账号用量聚合快照（替代随 stats-updated 每 30s 广播 520KB 载荷导致 V8 堆与 IPC 膨胀）。
+		if a.remoteRelay != nil && a.remoteRelay.GetConfig().Connected {
+			return marshalResponse(map[string]interface{}{
+				"accounts": map[string]interface{}{},
+			})
+		}
+		if a.usageTracker == nil {
+			return marshalResponse(map[string]interface{}{
+				"accounts": map[string]interface{}{},
+			})
+		}
+		return marshalResponse(a.usageTracker.GetPayload())
+
 	case "stats:model-range":
 		// 模型统计表按时间范围筛选(全部/今日/近三日/近七天)。
 		// 修复核心根因: 'all' 范围属于全量历史累计, 数据源必须采用 statsTracker 内存/stats.json 全量快照;

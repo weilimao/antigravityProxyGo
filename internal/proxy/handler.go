@@ -20,6 +20,40 @@ import (
 	"antigravity-proxy/internal/stats"
 )
 
+const (
+	pooledBodyInitCap = 32 * 1024
+	pooledBodyMaxCap  = 256 * 1024
+)
+
+var requestBodyBufferPool = sync.Pool{
+	New: func() interface{} {
+		b := new(bytes.Buffer)
+		b.Grow(pooledBodyInitCap)
+		return b
+	},
+}
+
+// readLimitedBodyWithPool 读取有界请求体并复用中等缓冲区，降低高频请求下的临时切片碎片分配。
+// 超过 pooledBodyMaxCap 的缓冲不回池，防止大报文长期滞留内存池。
+func readLimitedBodyWithPool(r io.Reader, maxBytes int64) ([]byte, error) {
+	if r == nil || maxBytes <= 0 {
+		return nil, nil
+	}
+	buf := requestBodyBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	_, err := io.Copy(buf, io.LimitReader(r, maxBytes))
+	var out []byte
+	if err == nil && buf.Len() > 0 {
+		out = make([]byte, buf.Len())
+		copy(out, buf.Bytes())
+	}
+	if buf.Cap() <= pooledBodyMaxCap {
+		buf.Reset()
+		requestBodyBufferPool.Put(buf)
+	}
+	return out, err
+}
+
 type ProxyHandler struct {
 	accountMgr             *account.Manager
 	sessionRouter          *session.Router
@@ -216,7 +250,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	bodyReadStart := time.Now()
-	rawBodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes))
+	rawBodyBytes, err := readLimitedBodyWithPool(r.Body, maxBodyBytes)
 	if err != nil {
 		http.Error(w, "Failed to read request body", http.StatusInternalServerError)
 		return

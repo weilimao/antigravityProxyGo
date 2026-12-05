@@ -43,11 +43,17 @@ func TestApp_Monitor_RemoteIsolation(t *testing.T) {
 		_ = os.RemoveAll(tempDir)
 	})
 
-	// 测试 1: 在纯本地单机模式下，getStatsPayload 必须准确返回本地的 5 条请求
+	// 测试 1: 在纯本地单机模式下，getStatsPayload 必须准确返回本地的 5 条请求，且不携带重型 usage 字段
 	localPayload := app.getStatsPayload(false)
 	lStats, ok := localPayload["stats"].(stats.GlobalStats)
 	if !ok || lStats.TotalRequests != 5 {
 		t.Fatalf("expected local stats to have 5 requests, got %+v", localPayload["stats"])
+	}
+	if _, hasUsage := localPayload["usage"]; hasUsage {
+		t.Fatalf("expected localPayload to omit heavy usage field")
+	}
+	if rev, ok := localPayload["rev"].(uint64); !ok || rev == 0 {
+		t.Fatalf("expected positive uint64 rev in localPayload, got %v (%T)", localPayload["rev"], localPayload["rev"])
 	}
 
 	// 测试 2: 切换至服务器模式，远端中继服务返回 0 请求

@@ -74,9 +74,9 @@ func isSilentStartRequested() bool {
 }
 
 func main() {
-	// 内存与性能平衡配置：设置 Go 堆内存软上限为 256MB，GOGC 调整为 80，兼顾挂机轻量化与大流量突发稳定性
-	debug.SetMemoryLimit(256 * 1024 * 1024)
-	debug.SetGCPercent(80)
+	// 内存与性能平衡配置：收敛 Go 堆内存软上限为 128MB，GOGC 调整为 50，降低常驻堆与页滞留
+	debug.SetMemoryLimit(128 * 1024 * 1024)
+	debug.SetGCPercent(50)
 
 	// 将工作目录切换为可执行文件实际目录，确保自启动时工作目录正确，防止托盘初始化失败
 	if exePath, err := os.Executable(); err == nil {
@@ -95,8 +95,12 @@ func main() {
 		defer lock.Unlock()
 	}
 
-	// Set WebView2 environment variable: 精简无关功能模块，保留 GPU Shader 缓存消除启动卡顿，V8 堆放宽至 256MB 消除大数据渲染 OOM
-	os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--mute-audio --disable-audio --disable-features=AudioServiceSandbox,VideoCaptureService,Translate,MediaRouter,SpareRendererForSitePerProcess,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,OptimizationHints --renderer-process-limit=1 --disable-site-isolation-trials --disable-background-networking --disable-component-update --disable-extensions --disable-sync --js-flags=\"--max-old-space-size=256\"")
+	// 经 third_party/go-webview2 真实透传到 ICoreWebView2EnvironmentOptions（绕过 Wails 硬编码覆盖与 env 清空）：
+	//   - 收紧 V8 老生代堆上限至 128MB，促发更积极的 JS GC 回收
+	//   - 保留原生 CalculateNativeWinOcclusion 遮挡检测，最小化/遮挡时自动释放离屏合成表面
+	webviewArgs := "--mute-audio --disable-audio --disable-features=AudioServiceSandbox,VideoCaptureService,Translate,MediaRouter,SpareRendererForSitePerProcess,InterestFeedContentSuggestions,OptimizationHints --renderer-process-limit=1 --disable-site-isolation-trials --disable-background-networking --disable-component-update --disable-extensions --disable-sync --js-flags=\"--max-old-space-size=128\""
+	_ = os.Setenv("AGP_WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", webviewArgs)
+	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", webviewArgs)
 
 	// Create an instance of the app structure
 	app := NewApp()

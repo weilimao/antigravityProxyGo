@@ -124,6 +124,7 @@ func (t *Tracker) AddRequestLog(reqLog *RequestLog) {
 	reqLog.RequestBody = TruncateRequestBody(reqLog.RequestBody)
 
 	isNew := t.mergeOrPrependLocked(reqLog)
+	t.rev++
 	t.Unlock()
 
 	if !isNew {
@@ -202,6 +203,7 @@ func (t *Tracker) AddRequestLogForFamily(reqLog *RequestLog) {
 	if len(t.requests) > MaxRequestLogs {
 		t.requests = t.requests[:MaxRequestLogs]
 	}
+	t.rev++
 	t.Unlock()
 
 	go func(rl *RequestLog, prMgr *pricing.Manager) {
@@ -270,6 +272,7 @@ func (t *Tracker) AddRequestLogInMemoryOnly(reqLog *RequestLog) {
 	reqLog.RequestBody = TruncateRequestBody(reqLog.RequestBody)
 
 	t.mergeOrPrependLocked(reqLog)
+	t.rev++
 	t.Unlock()
 
 	t.scheduleSave()
@@ -283,6 +286,7 @@ func (t *Tracker) ClearRetriesOrErrors(logType string) {
 	if logType == "ERROR" || logType == "ALL" {
 		t.stats.TotalErrors = 0
 	}
+	t.rev++
 	t.Unlock()
 
 	t.SaveToDisk()

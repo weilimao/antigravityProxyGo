@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"time"
 )
 
 var LastInsertError string
@@ -421,5 +422,78 @@ func PruneGlobalRequestLogs(maxLogs int) error {
 		)
 	`, maxLogs)
 	return err
+}
+
+// PruneExpiredRequestLogs 按保留天数分批淘汰过期 request_logs 明细及过期 ocr_cache 记录，
+// 防止桌面端本地 SQLite 文件与页缓存无限膨胀（同时保留近 30 天记录以覆盖全部近 7 天查询与导出）。
+func PruneExpiredRequestLogs(retentionDays int) (int64, error) {
+	if GlobalDB == nil || retentionDays <= 0 {
+		return 0, nil
+	}
+	cutoffISO := time.Now().AddDate(0, 0, -retentionDays).Format(time.RFC3339)
+	const batchLimit = 5000
+	var totalDeleted int64
+
+	for {
+		res, err := GlobalDB.Exec(`
+			DELETE FROM request_logs
+			WHERE id IN (
+				SELECT id FROM request_logs
+				WHERE length(timestamp) >= 19
+				  AND julianday(timestamp) < julianday(?)
+				LIMIT ?
+			)
+		`, cutoffISO, batchLimit)
+		if err != nil {
+			return totalDeleted, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return totalDeleted, err
+		}
+		totalDeleted += affected
+		if affected < batchLimit {
+			break
+		}
+	}
+
+	// 顺带清理已过期的 OCR 缓存行
+	_, _ = GlobalDB.Exec(`
+		DELETE FROM ocr_cache
+		WHERE expires_at != '' AND julianday(expires_at) < julianday('now')
+	`)
+
+	return totalDeleted, nil
+}
+
+// RunDatabaseMaintenance 执行桌面端低频数据库维护：
+// 1. 清理超出 retentionDays 天的历史明细；
+// 2. 执行 PRAGMA wal_checkpoint(TRUNCATE) 控制 WAL 日志体积；
+// 3. 当大量删除行或空闲页占比过高时触发一次 VACUUM 回收磁盘与页面碎片。
+func RunDatabaseMaintenance(retentionDays int) (int64, bool, error) {
+	if GlobalDB == nil {
+		return 0, false, nil
+	}
+	deleted, err := PruneExpiredRequestLogs(retentionDays)
+	if err != nil {
+		return deleted, false, err
+	}
+
+	_, _ = GlobalDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+
+	var freelistPages, totalPages int64
+	_ = GlobalDB.QueryRow(`PRAGMA freelist_count;`).Scan(&freelistPages)
+	_ = GlobalDB.QueryRow(`PRAGMA page_count;`).Scan(&totalPages)
+
+	shouldVacuum := deleted >= 5000 || freelistPages >= 4096 || (totalPages > 4096 && freelistPages > totalPages/4)
+	if !shouldVacuum {
+		return deleted, false, nil
+	}
+
+	if _, err := GlobalDB.Exec(`VACUUM;`); err != nil {
+		return deleted, false, err
+	}
+	_, _ = GlobalDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	return deleted, true, nil
 }
 

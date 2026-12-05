@@ -189,3 +189,66 @@ func TestPruneGlobalRequestLogs_Strict150Limit(t *testing.T) {
 	}
 }
 
+func TestPruneExpiredRequestLogsAndMaintenance(t *testing.T) {
+	dir := t.TempDir()
+	if err := InitDB(dir); err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() {
+		CloseDB()
+		GlobalDB = nil
+	})
+
+	now := time.Now()
+	oldTS := now.AddDate(0, 0, -45).Format(time.RFC3339)
+	recentTS := now.AddDate(0, 0, -2).Format(time.RFC3339)
+
+	for i := 0; i < 5; i++ {
+		if err := InsertRequestLog(&RequestLog{
+			ReqID:     fmt.Sprintf("expired-%d", i),
+			Timestamp: oldTS,
+			Mode:      "local",
+			UserID:    "u1",
+			ModelName: "gemini-2.5-pro",
+			InTokens:  100,
+		}); err != nil {
+			t.Fatalf("InsertRequestLog expired: %v", err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if err := InsertRequestLog(&RequestLog{
+			ReqID:     fmt.Sprintf("recent-%d", i),
+			Timestamp: recentTS,
+			Mode:      "local",
+			UserID:    "u1",
+			ModelName: "gemini-2.5-flash",
+			InTokens:  200,
+		}); err != nil {
+			t.Fatalf("InsertRequestLog recent: %v", err)
+		}
+	}
+
+	deleted, _, err := RunDatabaseMaintenance(30)
+	if err != nil {
+		t.Fatalf("RunDatabaseMaintenance failed: %v", err)
+	}
+	if deleted != 5 {
+		t.Fatalf("expected 5 expired logs deleted, got %d", deleted)
+	}
+
+	var remaining int
+	if err := GlobalDB.QueryRow(`SELECT COUNT(*) FROM request_logs`).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining: %v", err)
+	}
+	if remaining != 3 {
+		t.Fatalf("expected 3 recent logs remaining, got %d", remaining)
+	}
+
+	// 验证近 7 天窗口统计完全保留
+	stats7d := QueryModelStatsSince(now.AddDate(0, 0, -7).Format(time.RFC3339))
+	if m, ok := stats7d["gemini-2.5-flash"]; !ok || m.Reqs != 3 {
+		t.Fatalf("expected 3 recent gemini-2.5-flash stats in 7d window, got %+v", stats7d)
+	}
+}
+
+

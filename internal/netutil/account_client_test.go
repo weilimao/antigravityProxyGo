@@ -189,3 +189,39 @@ func TestNewIsolatedTransport_TLSClientHelloMatchesOfficial(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneIdleAccountTransports(t *testing.T) {
+	t.Cleanup(func() {
+		ResetAllAccountTransports()
+	})
+
+	trStale := GetAccountTransport("acc-stale")
+	trStaleH2 := GetAccountH2Transport("acc-stale")
+	trFresh := GetAccountTransport("acc-fresh")
+
+	// 将 acc-stale 标记为 20 分钟前最后使用
+	staleNano := time.Now().Add(-20 * time.Minute).UnixNano()
+	accountTransportPool.mu.RLock()
+	accountTransportPool.entries["acc-stale"].touch(staleNano)
+	accountTransportPool.mu.RUnlock()
+	accountH2TransportPool.mu.RLock()
+	accountH2TransportPool.entries["acc-stale"].touch(staleNano)
+	accountH2TransportPool.mu.RUnlock()
+
+	evicted := PruneIdleAccountTransports(15 * time.Minute)
+	if evicted != 2 {
+		t.Fatalf("expected 2 stale transports pruned (http1 + h2), got %d", evicted)
+	}
+
+	// 活跃账号保持原实例不变
+	if got := GetAccountTransport("acc-fresh"); got != trFresh {
+		t.Fatalf("expected active account transport to remain cached")
+	}
+	// 淘汰后的账号再次请求时重建新实例
+	if got := GetAccountTransport("acc-stale"); got == trStale {
+		t.Fatalf("expected pruned http1 transport to be recreated")
+	}
+	if got := GetAccountH2Transport("acc-stale"); got == trStaleH2 {
+		t.Fatalf("expected pruned h2 transport to be recreated")
+	}
+}

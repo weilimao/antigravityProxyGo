@@ -68,6 +68,16 @@ export function copyElementText(elementId: string) {
 }
 
 
+export function clearPacketsViewCache() {
+    packetsList = [];
+    selectedPacket = null;
+    generatedDocContent = '';
+    const container = document.getElementById('packetListContainer');
+    if (container) {
+        container.innerHTML = '';
+    }
+}
+
 // Render intercepted packages list
 export async function refreshPacketsList() {
     packetListContainer = document.getElementById('packetListContainer');

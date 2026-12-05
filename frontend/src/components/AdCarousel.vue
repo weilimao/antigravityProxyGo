@@ -1,7 +1,7 @@
 <template>
   <div 
     v-if="isVisible && ads.length > 0" 
-    class="w-full relative group rounded-xl overflow-hidden border border-outline-variant/30 shadow-sm hover:shadow-md transition-all duration-300 bg-white/70 dark:bg-[#1a1f30]/80 backdrop-blur select-none mb-2"
+    class="w-full relative group rounded-xl overflow-hidden border border-outline-variant/30 shadow-sm hover:shadow-md transition-all duration-300 bg-white/90 dark:bg-[#1a1f30]/95 select-none mb-2"
     @mouseenter="handleMouseEnter"
     @mouseleave="handleMouseLeave"
   >
@@ -188,7 +188,18 @@ function closeBanner() {
   }
 }
 
+function handleVisibilityChange() {
+  if (document.visibilityState === 'visible') {
+    if (isVisible.value && ads.value.length > 1) {
+      startTimer();
+    }
+  } else {
+    stopTimer();
+  }
+}
+
 onMounted(async () => {
+  document.addEventListener('visibilitychange', handleVisibilityChange);
   // 检查是否在此会话中已被关闭
   try {
     if (sessionStorage.getItem('antigravity_top_ad_dismissed') === 'true') {
@@ -202,7 +213,7 @@ onMounted(async () => {
   try {
     const list = await fetchTopBannerAds();
     ads.value = list;
-    if (list.length > 1) {
+    if (list.length > 1 && document.visibilityState === 'visible') {
       startTimer();
     }
   } catch (err) {
@@ -211,6 +222,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
   stopTimer();
 });
 </script>

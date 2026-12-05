@@ -139,6 +139,7 @@ func (t *Tracker) TrackRequestForPool(modelName string, inTokens, outTokens, cac
 	}
 	cost := t.pricingMgr.CalculateCost(modelName, inTokens, outTokens, cachedTokens)
 	ps.Cost = math.Round((ps.Cost+cost)*1000000.0) / 1000000.0
+	t.rev++
 
 	t.scheduleSave()
 }

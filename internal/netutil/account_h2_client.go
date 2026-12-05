@@ -3,7 +3,6 @@ package netutil
 import (
 	"crypto/tls"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -15,8 +14,7 @@ import (
 // （ForceAttemptHTTP2=false）的 CloudCode 连接池完全解耦、互不干扰。
 
 var (
-	accountH2TransportsMu sync.RWMutex
-	accountH2Transports   = make(map[string]*http.Transport)
+	accountH2TransportPool = newIsolatedTransportPool(NewIsolatedH2Transport)
 
 	sharedH2Transport *http.Transport
 	sharedH2Once      sync.Once
@@ -57,32 +55,7 @@ func GetAccountH2Transport(accountKey string) *http.Transport {
 	if key == "" {
 		return getSharedH2Transport()
 	}
-
-	accountH2TransportsMu.RLock()
-	tr, exists := accountH2Transports[key]
-	accountH2TransportsMu.RUnlock()
-	if exists && tr != nil {
-		return tr
-	}
-
-	accountH2TransportsMu.Lock()
-	defer accountH2TransportsMu.Unlock()
-	if tr, exists = accountH2Transports[key]; exists && tr != nil {
-		return tr
-	}
-	if len(accountH2Transports) >= 256 {
-		for k, oldTr := range accountH2Transports {
-			if strings.HasPrefix(k, "tok-") {
-				delete(accountH2Transports, k)
-				if oldTr != nil {
-					oldTr.CloseIdleConnections()
-				}
-			}
-		}
-	}
-	tr = NewIsolatedH2Transport()
-	accountH2Transports[key] = tr
-	return tr
+	return accountH2TransportPool.get(key)
 }
 
 // GetAccountH2Client 返回绑定指定账号专属 HTTP/2 连接池的 *http.Client。
@@ -102,12 +75,7 @@ func CloseAccountH2IdleConnections(accountKey string) {
 		}
 		return
 	}
-	accountH2TransportsMu.RLock()
-	tr, exists := accountH2Transports[key]
-	accountH2TransportsMu.RUnlock()
-	if exists && tr != nil {
-		tr.CloseIdleConnections()
-	}
+	accountH2TransportPool.closeIdle(key)
 }
 
 // CloseAccountH2Transport 关闭并移除指定账号的专属 HTTP/2 Transport。
@@ -116,29 +84,12 @@ func CloseAccountH2Transport(accountKey string) {
 	if key == "" {
 		return
 	}
-	accountH2TransportsMu.Lock()
-	tr, exists := accountH2Transports[key]
-	if exists {
-		delete(accountH2Transports, key)
-	}
-	accountH2TransportsMu.Unlock()
-	if tr != nil {
-		tr.CloseIdleConnections()
-	}
+	accountH2TransportPool.remove(key)
 }
 
 // ResetAllAccountH2Transports 关闭并清空所有账号的专属 HTTP/2 连接池及共享 HTTP/2 连接池。
 func ResetAllAccountH2Transports() {
-	accountH2TransportsMu.Lock()
-	oldMap := accountH2Transports
-	accountH2Transports = make(map[string]*http.Transport)
-	accountH2TransportsMu.Unlock()
-
-	for _, tr := range oldMap {
-		if tr != nil {
-			tr.CloseIdleConnections()
-		}
-	}
+	accountH2TransportPool.resetAll()
 	if sharedH2Transport != nil {
 		sharedH2Transport.CloseIdleConnections()
 	}

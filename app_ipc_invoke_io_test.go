@@ -104,3 +104,17 @@ func TestIOInvokeIPC_RequestLogsExportCSV(t *testing.T) {
 		t.Errorf("CSV 记录数据不匹配! 未找到包含 450ms 首帧响应时间的记录, 文件内容:\n%s", csvContent)
 	}
 }
+
+func TestApp_UsageGetIPC(t *testing.T) {
+	app := &App{}
+	res, handled, err := app.handleIOInvokeIPC("usage:get", nil)
+	if err != nil {
+		t.Fatalf("usage:get failed: %v", err)
+	}
+	if !handled {
+		t.Fatalf("expected usage:get to be handled")
+	}
+	if !strings.Contains(res, `"accounts"`) {
+		t.Fatalf("expected accounts key in usage:get response, got %s", res)
+	}
+}
