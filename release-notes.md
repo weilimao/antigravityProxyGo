@@ -1,3 +1,18 @@
+### v1.8.1 更新日志
+
+- **AICode / v1internal 全双工 gRPC 流式透传与遥测护栏加固**：
+  - **全双工 HTTP/2 gRPC 流式透传**：新增 `grpc_stream_proxy` 模块与远程中继专用 HTTP/2 Transport（`getRemoteH2Transport`），支持 `aicode` / `v1internal` 长连接全双工流式边读边转发，并旁路有限截取首段报文样本用于抓包诊断；
+  - **遥测端点拦截与追踪头清洗**：统一拦截 `recordClientEvent`、`recordTrajectoryAnalytics`、`recordSmartchoicesFeedback`、`recordCodeAssistMetrics` 等遥测上报端点，并在配额复放模板中过滤 `x-aicode-` 系列追踪请求头。
+
+- **应用内更新缓存复用与下载状态同步**：
+  - **安装包缓存校验与断点状态恢复**：`update.Manager` 新增安装包元信息与 SHA256 校验缓存（`GetCachedInstaller`）、下载中状态查询（`IsDownloading`）及过期安装包清理（`CleanupStaleInstallers`）；
+  - **前后端更新体验优化**：`app:check-for-updates` 支持直接识别本地已缓存安装包并推送 `app:update-ready-to-install`，同时支持正在下载任务切回面板后的进度同步与失败状态提示优化。
+
+- **配额百分比显示精度优化**：
+  - 新增 `quotaPercentUtils` 统一配额百分比提取与格式化逻辑，优先采用高精度 `remainingFraction * 100`，在聚合配额面板与单账号进度条中智能展示整数或两位小数百分比。
+
+---
+
 ### v1.8.0 更新日志
 
 - **系统性内存占用治理与轻量化运行时（Memory Optimization，重点）**：
