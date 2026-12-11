@@ -24,6 +24,7 @@ import (
 
 	"antigravity-proxy/internal/db"
 	"antigravity-proxy/internal/stats"
+	"golang.org/x/net/http2"
 )
 
 // getRemoteClient 动态获取并复用具备远程中继拨号链路的全局 http.Client 单例
@@ -57,6 +58,37 @@ func (h *ProxyHandler) getRemoteClient() *http.Client {
 	return h.remoteClient
 }
 
+// getRemoteH2Transport 获取或复用支持 HTTP/2 的远程中继 Transport（专用于全双工 gRPC 流透传，无整包超时限制）。
+func (h *ProxyHandler) getRemoteH2Transport() *http.Transport {
+	h.remoteClientMu.Lock()
+	defer h.remoteClientMu.Unlock()
+
+	if h.remoteH2Transport != nil {
+		return h.remoteH2Transport
+	}
+
+	tlsCfg := getRemoteTLSConfig("")
+	tlsCfg.NextProtos = []string{"h2", "http/1.1"}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if currentRr := h.getRemoteRelay(); currentRr != nil && currentRr.IsConnected() {
+				return currentRr.DialThroughRemote(addr)
+			}
+			return nil, errors.New("remote relay disconnected")
+		},
+		TLSClientConfig:       tlsCfg,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	_ = http2.ConfigureTransport(tr)
+	h.remoteH2Transport = tr
+	return tr
+}
+
 // ResetRemoteClient 清理并重置远程中继 HTTP Client 单例。
 // 在 Disconnect 或切换远程中继后调用，确保旧的 Transport（含旧 TLS 配置和连接池）被释放。
 func (h *ProxyHandler) ResetRemoteClient() {
@@ -67,6 +99,10 @@ func (h *ProxyHandler) ResetRemoteClient() {
 			t.CloseIdleConnections()
 		}
 		h.remoteClient = nil
+	}
+	if h.remoteH2Transport != nil {
+		h.remoteH2Transport.CloseIdleConnections()
+		h.remoteH2Transport = nil
 	}
 }
 

@@ -141,7 +141,7 @@ func skipReplayHeader(key, value string) bool {
 	for _, prefix := range []string{
 		"x-relay-", "x-antigravity-", "sec-ch-ua", "sec-fetch-",
 		"x-stainless-", "anthropic-", "openai-", "x-claude-", "x-codex-", "x-forwarded-", "cf-",
-		"x-goog-sherlog-", "x-aicode-trajectory-", "x-cloudaicompanion-", "x-b3-",
+		"x-goog-sherlog-", "x-aicode-", "x-cloudaicompanion-", "x-b3-",
 	} {
 		if strings.HasPrefix(lowerKey, prefix) {
 			return true

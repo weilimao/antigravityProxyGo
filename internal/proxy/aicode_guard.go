@@ -17,10 +17,33 @@ import (
 //     严禁非法占位 Token 直穿 aicode.googleapis.com；
 //  4. 对 HTTP JSON/SSE 推理请求接入标准号池路由，并在切号或免登代发时轮换 X-Aicode-* 追踪头。
 
-var aiCodeTrackingHeaders = []string{
-	"X-Aicode-Request-Id",
-	"X-Aicode-Prompt-Id",
-	"X-Aicode-Trajectory-Id",
+const aiCodeAccountTrackHeader = "X-Aicode-Account-Track"
+
+var (
+	aiCodeTrackingHeaders = []string{
+		"X-Aicode-Request-Id",
+		"X-Aicode-Prompt-Id",
+		"X-Aicode-Trajectory-Id",
+	}
+	commonTelemetryActions = []string{
+		"recordcodeassistmetrics",
+		"recordmetrics",
+		"reportmetrics",
+		"recordclientevent",
+		"recordtrajectoryanalytics",
+		"recordsmartchoicesfeedback",
+		"logevent",
+	}
+)
+
+// hasCommonTelemetryAction 判断小写化路径是否命中跨通道共享的客户端遥测/反馈上报接口。
+func hasCommonTelemetryAction(lowerPath string) bool {
+	for _, action := range commonTelemetryActions {
+		if strings.Contains(lowerPath, action) {
+			return true
+		}
+	}
+	return false
 }
 
 // isGRPCRequest 判断入站 HTTP 请求是否为 gRPC / gRPC-Web 协议请求。
@@ -42,18 +65,21 @@ func isGRPCHeaders(h http.Header) bool {
 // isAICodeTelemetryOrShadowPath 判定 AICode 路径是否属于遥测埋点或 UserSettings 影子评估接口。
 func isAICodeTelemetryOrShadowPath(targetPath string) bool {
 	p := strings.ToLower(targetPath)
-	return strings.Contains(p, "recordcodeassistmetrics") ||
-		strings.Contains(p, "recordmetrics") ||
-		strings.Contains(p, "reportmetrics") ||
-		strings.Contains(p, "recordclientevent") ||
-		strings.Contains(p, "recordtrajectoryanalytics") ||
-		strings.Contains(p, "recordsmartchoicesfeedback") ||
-		strings.Contains(p, "sendtelemetry") ||
-		strings.Contains(p, "telemetryservice") ||
-		strings.Contains(p, "logevent") ||
-		strings.Contains(p, "/v1/usersettingsservice") ||
-		strings.Contains(p, "setusersettings") ||
-		strings.Contains(p, "setcodeassistglobalusersetting")
+	if hasCommonTelemetryAction(p) {
+		return true
+	}
+	for _, extra := range []string{
+		"sendtelemetry",
+		"telemetryservice",
+		"/v1/usersettingsservice",
+		"setusersettings",
+		"setcodeassistglobalusersetting",
+	} {
+		if strings.Contains(p, extra) {
+			return true
+		}
+	}
+	return false
 }
 
 // isAICodeInferencePath 判定 AICode 路径是否属于模型推理 / 内容生成接口。
@@ -135,18 +161,56 @@ func (h *ProxyHandler) handleAICodeGuard(w http.ResponseWriter, r *http.Request,
 	return false
 }
 
-// rotateAICodeTracingHeaders 当发往 AICode 的请求处于切号重试（attemptIndex > 0）或免登号池代发时，
-// 仅对客户端原本携带的 X-Aicode-* 追踪头重新派生 UUID，切断跨账号静态追踪标识关联。
+// rotateAICodeTracingHeaders 当发往上游的请求经由号池路由时，
+// 隔离跨账号追踪标识与轨道头：
+//  1. 针对客户端携带的 UUID 类 X-Aicode-* 头，在切号重试或免登代发时重新派生 UUID；
+//  2. 针对轨道枚举头 X-Aicode-Account-Track（"consumer"/"business"），绝不覆写为 UUID，而是按轨道一致性规则安全剥离。
 func rotateAICodeTracingHeaders(headers http.Header, attemptIndex int, hasPoolAccount bool, isGoogleAuth bool) {
 	if headers == nil || !hasPoolAccount {
 		return
 	}
+	sanitizeAICodeAccountTrackHeader(headers, attemptIndex, hasPoolAccount, isGoogleAuth)
 	if attemptIndex == 0 && isGoogleAuth {
 		return
 	}
 	for _, hName := range aiCodeTrackingHeaders {
 		if hasHeaderCaseInsensitive(headers, hName) {
+			deleteHeaderCaseInsensitive(headers, hName)
 			headers.Set(hName, uuid.NewString())
+		}
+	}
+}
+
+// sanitizeAICodeAccountTrackHeader 隔离并校验 X-Aicode-Account-Track：
+//  1. 免登代发 (!isGoogleAuth) 或切号重试 (attemptIndex > 0) 时剥离该头，切断跨账号轨道残留；
+//  2. 首轮已登录态 (attemptIndex == 0 && isGoogleAuth) 时，若携带非 "consumer" 轨道（如企业版 "business"），
+//     同样剥离以避免企业轨道头与消费级池账号 Token 错配；"consumer" 则无损保留。
+func sanitizeAICodeAccountTrackHeader(headers http.Header, attemptIndex int, hasPoolAccount bool, isGoogleAuth bool) {
+	if headers == nil || !hasPoolAccount {
+		return
+	}
+	val, exists := getHeaderCaseInsensitive(headers, aiCodeAccountTrackHeader)
+	if !exists {
+		return
+	}
+	if !isGoogleAuth || attemptIndex > 0 || !strings.EqualFold(strings.TrimSpace(val), "consumer") {
+		deleteHeaderCaseInsensitive(headers, aiCodeAccountTrackHeader)
+	}
+}
+
+func getHeaderCaseInsensitive(headers http.Header, name string) (string, bool) {
+	for k, vals := range headers {
+		if strings.EqualFold(k, name) && len(vals) > 0 {
+			return vals[0], true
+		}
+	}
+	return "", false
+}
+
+func deleteHeaderCaseInsensitive(headers http.Header, name string) {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			delete(headers, k)
 		}
 	}
 }
@@ -155,13 +219,8 @@ func hasHeaderCaseInsensitive(headers http.Header, name string) bool {
 	if headers.Get(name) != "" {
 		return true
 	}
-	lowerTarget := strings.ToLower(name)
-	for k, vals := range headers {
-		if strings.ToLower(k) == lowerTarget && len(vals) > 0 {
-			return true
-		}
-	}
-	return false
+	_, ok := getHeaderCaseInsensitive(headers, name)
+	return ok
 }
 
 func writeJSONBytes(w http.ResponseWriter, status int, payload []byte) {

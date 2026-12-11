@@ -4,6 +4,7 @@ import translations from '../shared/i18n';
 
 let lblCurrentVersion: HTMLElement | null = null;
 let btnCheckUpdate: HTMLButtonElement | null = null;
+let lblBtnCheckUpdate: HTMLElement | null = null;
 let iconCheckUpdate: HTMLElement | null = null;
 
 let updateModal: HTMLElement | null = null;
@@ -21,9 +22,77 @@ let btnUpdateModalConfirm: HTMLButtonElement | null = null;
 let btnUpdateModalCancel: HTMLButtonElement | null = null;
 
 let latestUpdateAssets: any = null;
+let latestReleaseVersion: string | null = null;
 let downloadedInstallerPath: string | null = null;
+let downloadedVersion: string | null = null;
 let updaterState = 'idle';
 let isManualCheck = false;
+let isDownloading = false;
+let isBackgroundDownloading = false;
+let lastDownloadProgress: { percent?: number; downloaded?: number; total?: number } = { percent: 0 };
+let isUpdaterEventsBound = false;
+let autoCheckTimer: any = null;
+
+function syncCheckUpdateButtonUI() {
+    lblBtnCheckUpdate = document.getElementById('lblBtnCheckUpdate');
+    iconCheckUpdate = document.getElementById('iconCheckUpdate');
+    const dict = translations[state.currentLanguage] || {};
+
+    if (isDownloading) {
+        const pct = Math.max(0, Math.min(100, Number(lastDownloadProgress.percent ?? 0)));
+        if (lblBtnCheckUpdate) {
+            lblBtnCheckUpdate.textContent = `${dict.bgDownloadingBtn || '后台下载中'} ${pct}%`;
+        }
+        if (iconCheckUpdate) {
+            iconCheckUpdate.classList.add('animate-spin');
+        }
+    } else {
+        if (lblBtnCheckUpdate) {
+            lblBtnCheckUpdate.textContent = dict.btnCheckUpdate || '检查更新';
+        }
+        if (iconCheckUpdate && updaterState !== 'checking') {
+            iconCheckUpdate.classList.remove('animate-spin');
+        }
+    }
+}
+
+export function enterBackgroundDownload() {
+    if (!isDownloading && updaterState !== 'downloading') {
+        return;
+    }
+    isBackgroundDownloading = true;
+    hideModal();
+    syncCheckUpdateButtonUI();
+}
+
+export function getUpdaterSnapshot() {
+    return {
+        updaterState,
+        isDownloading,
+        isBackgroundDownloading,
+        lastDownloadProgress: { ...lastDownloadProgress },
+        latestReleaseVersion,
+        downloadedInstallerPath,
+        downloadedVersion,
+    };
+}
+
+export function resetUpdaterStateForTest() {
+    if (autoCheckTimer) {
+        clearTimeout(autoCheckTimer);
+        autoCheckTimer = null;
+    }
+    latestUpdateAssets = null;
+    latestReleaseVersion = null;
+    downloadedInstallerPath = null;
+    downloadedVersion = null;
+    updaterState = 'idle';
+    isManualCheck = false;
+    isDownloading = false;
+    isBackgroundDownloading = false;
+    lastDownloadProgress = { percent: 0 };
+    isUpdaterEventsBound = false;
+}
 
 function formatVersion(ver?: string | null): string {
     if (!ver) return '';
@@ -112,6 +181,7 @@ export function setUpdaterUIState(uiState: string, info: any = {}) {
             };
         }
     } else if (uiState === 'update-available') {
+        latestReleaseVersion = info.latestVersion || latestReleaseVersion;
         showModal();
         updateModalIcon.textContent = 'rocket_launch';
         updateModalIcon.className = 'material-symbols-outlined text-[36px] text-amber-500 animate-none';
@@ -128,11 +198,23 @@ export function setUpdaterUIState(uiState: string, info: any = {}) {
         btnUpdateModalConfirm.className = 'px-4 py-2 text-[12px] font-bold bg-primary text-white hover:bg-primary/90 rounded-lg transition-colors shadow-sm cursor-pointer';
         btnUpdateModalConfirm.onclick = async () => {
             if (latestUpdateAssets) {
-                setUpdaterUIState('downloading');
+                isBackgroundDownloading = false;
+                isDownloading = true;
+                lastDownloadProgress = { percent: 0 };
+                setUpdaterUIState('downloading', { percent: 0 });
                 try {
-                    await ipcRenderer.invoke('app:start-download-update', latestUpdateAssets);
+                    const res = await ipcRenderer.invoke('app:start-download-update', latestUpdateAssets, latestReleaseVersion || '');
+                    if (res && typeof res === 'object' && res.error) {
+                        isDownloading = false;
+                        isBackgroundDownloading = false;
+                        syncCheckUpdateButtonUI();
+                        setUpdaterUIState('error', { message: res.error });
+                    }
                 } catch (err: any) {
-                    setUpdaterUIState('error', { message: err.message || err });
+                    isDownloading = false;
+                    isBackgroundDownloading = false;
+                    syncCheckUpdateButtonUI();
+                    setUpdaterUIState('error', { message: err?.message || String(err) });
                 }
             }
         };
@@ -159,26 +241,52 @@ export function setUpdaterUIState(uiState: string, info: any = {}) {
             };
         }
     } else if (uiState === 'downloading') {
-        showModal();
-        if (updateModalCloseBtn) {
-            updateModalCloseBtn.classList.add('pointer-events-none', 'opacity-50');
+        isDownloading = true;
+        if (info && info.percent !== undefined) {
+            lastDownloadProgress = { ...lastDownloadProgress, ...info };
+        }
+        if (!isBackgroundDownloading) {
+            showModal();
         }
 
         updateModalIcon.textContent = 'download';
         updateModalIcon.className = 'material-symbols-outlined text-[36px] text-primary animate-bounce';
         updateModalStatusTitle.textContent = dict.downloadingUpdate || '正在下载更新包...';
         
-        const percent = info.percent || 0;
-        updateModalStatusMsg.textContent = `Progress: ${percent}%`;
+        const percent = Math.max(0, Math.min(100, Number(lastDownloadProgress.percent || 0)));
+        const verLabel = formatVersion(latestReleaseVersion);
+        updateModalStatusMsg.textContent = verLabel ? `${verLabel} · Progress: ${percent}%` : `Progress: ${percent}%`;
         
         updateModalProgressContainer.classList.remove('hidden');
         updateModalProgressBarFill.style.width = `${percent}%`;
+
+        updateModalActions.classList.remove('hidden');
+        btnUpdateModalConfirm.classList.add('hidden');
+        btnUpdateModalCancel.textContent = dict.btnBackgroundDownload || '后台下载';
+        btnUpdateModalCancel.onclick = () => {
+            enterBackgroundDownload();
+        };
+        syncCheckUpdateButtonUI();
     } else if (uiState === 'downloaded') {
+        isDownloading = false;
+        isBackgroundDownloading = false;
+        syncCheckUpdateButtonUI();
         showModal();
         updateModalIcon.textContent = 'download_done';
         updateModalIcon.className = 'material-symbols-outlined text-[36px] text-emerald-500 animate-none';
-        updateModalStatusTitle.textContent = dict.downloadComplete || '下载完成，重启后生效';
-        updateModalStatusMsg.textContent = '';
+        updateModalStatusTitle.textContent = info.alreadyDownloaded
+            ? (dict.cachedUpdateReady || '已下载最新版本，是否立即重启安装？')
+            : (dict.downloadComplete || '下载完成，是否立即重启安装？');
+
+        const readyVer = formatVersion(info.latestVersion || downloadedVersion);
+        updateModalStatusMsg.textContent = readyVer
+            ? `${dict.readyVersionLabel || '就绪版本'}: ${readyVer}`
+            : '';
+
+        if (info.releaseNotes) {
+            updateModalChangelogContainer.classList.remove('hidden');
+            updateModalChangelog.textContent = info.releaseNotes;
+        }
         
         updateModalActions.classList.remove('hidden');
         btnUpdateModalConfirm.textContent = dict.btnRestartNow || '立即重启';
@@ -195,6 +303,9 @@ export function setUpdaterUIState(uiState: string, info: any = {}) {
             setUpdaterUIState('idle');
         };
     } else if (uiState === 'error') {
+        isDownloading = false;
+        isBackgroundDownloading = false;
+        syncCheckUpdateButtonUI();
         showModal();
         updateModalIcon.textContent = 'error';
         updateModalIcon.className = 'material-symbols-outlined text-[36px] text-rose-500 animate-none';
@@ -226,56 +337,98 @@ export async function initAppVersion() {
 export async function initAboutPanelEvents() {
     lblCurrentVersion = document.getElementById('lblCurrentVersion');
     btnCheckUpdate = document.getElementById('btnCheckUpdate') as HTMLButtonElement | null;
+    lblBtnCheckUpdate = document.getElementById('lblBtnCheckUpdate');
     iconCheckUpdate = document.getElementById('iconCheckUpdate');
 
-    // 1. 初始化关于页面的版本号显示
+    // 1. 初始化关于页面的版本号显示与按钮状态同步
     await initAppVersion();
+    syncCheckUpdateButtonUI();
 
     // 2. 绑定检查更新按钮的点击事件
     if (btnCheckUpdate) {
         btnCheckUpdate.onclick = async () => {
+            if (isDownloading) {
+                isBackgroundDownloading = false;
+                setUpdaterUIState('downloading', lastDownloadProgress);
+                return;
+            }
             isManualCheck = true;
             if (iconCheckUpdate) iconCheckUpdate.classList.add('animate-spin');
             setUpdaterUIState('checking');
             try {
-                await ipcRenderer.invoke('app:check-for-updates', true);
+                const res = await ipcRenderer.invoke('app:check-for-updates', true);
+                if (res && typeof res === 'object' && res.error) {
+                    setUpdaterUIState('error', { message: res.error });
+                }
             } catch (err: any) {
-                setUpdaterUIState('error', { message: err.message || err });
+                setUpdaterUIState('error', { message: err?.message || String(err) });
             } finally {
-                if (iconCheckUpdate) iconCheckUpdate.classList.remove('animate-spin');
+                if (!isDownloading && iconCheckUpdate) {
+                    iconCheckUpdate.classList.remove('animate-spin');
+                }
             }
         };
     }
 }
 
-export function initUpdaterEvents() {
+export function initUpdaterEvents(options?: { skipStartupAutoCheck?: boolean }) {
     updateModalCloseBtn = document.getElementById('updateModalCloseBtn');
-    if (updateModalCloseBtn) {
+    if (updateModalCloseBtn && !(updateModalCloseBtn as any)._updaterCloseBound) {
+        (updateModalCloseBtn as any)._updaterCloseBound = true;
         updateModalCloseBtn.addEventListener('click', () => {
-            if (updaterState !== 'downloading') {
+            if (isDownloading || updaterState === 'downloading') {
+                enterBackgroundDownload();
+            } else {
                 hideModal();
                 setUpdaterUIState('idle');
             }
         });
     }
 
-    ipcRenderer.on('app:update-available', (event: any, data: any) => {
+    if (isUpdaterEventsBound) {
+        return;
+    }
+    isUpdaterEventsBound = true;
+
+    ipcRenderer.on('app:update-available', (_event: any, data: any) => {
         latestUpdateAssets = data.assets;
+        latestReleaseVersion = data.latestVersion || null;
         downloadedInstallerPath = null;
+        downloadedVersion = null;
         setUpdaterUIState('update-available', data);
     });
 
-    ipcRenderer.on('app:update-not-available', (event: any, data: any) => {
+    ipcRenderer.on('app:update-ready-to-install', (_event: any, data: any) => {
+        isDownloading = false;
+        isBackgroundDownloading = false;
+        downloadedInstallerPath = data?.filePath || null;
+        downloadedVersion = data?.latestVersion || null;
+        latestReleaseVersion = data?.latestVersion || latestReleaseVersion;
+        setUpdaterUIState('downloaded', {
+            ...data,
+            alreadyDownloaded: true,
+        });
+    });
+
+    ipcRenderer.on('app:update-not-available', (_event: any, data: any) => {
         setUpdaterUIState('no-update', data);
     });
 
-    ipcRenderer.on('app:download-progress', (event: any, progress: any) => {
+    ipcRenderer.on('app:download-progress', (_event: any, progress: any) => {
         setUpdaterUIState('downloading', progress);
     });
 
-    ipcRenderer.on('app:download-complete', (event: any, filePath: string) => {
-        downloadedInstallerPath = filePath;
-        setUpdaterUIState('downloaded');
+    ipcRenderer.on('app:download-complete', (_event: any, payload: any) => {
+        const filePath = typeof payload === 'string' ? payload : (payload?.filePath || '');
+        const version = typeof payload === 'object' && payload?.latestVersion ? payload.latestVersion : latestReleaseVersion;
+        isDownloading = false;
+        isBackgroundDownloading = false;
+        downloadedInstallerPath = filePath || null;
+        downloadedVersion = version || null;
+        setUpdaterUIState('downloaded', {
+            latestVersion: downloadedVersion,
+            alreadyDownloaded: false,
+        });
         // 不再自动弹出文件管理器定位安装包：
         // 弹出的资源管理器窗口会诱导用户手动双击 .exe，走无 /S 的交互式 NSIS 向导
         // （“Choose Install Location / Install”），破坏应用内无感静默更新。
@@ -287,18 +440,21 @@ export function initUpdaterEvents() {
         }
     });
 
-    ipcRenderer.on('app:update-error', (event: any, errMsg: string) => {
+    ipcRenderer.on('app:update-error', (_event: any, errMsg: string) => {
         setUpdaterUIState('error', { message: errMsg });
     });
 
     // 启动 5 秒后，在后台静默触发一次自动版本检查
-    setTimeout(async () => {
-        isManualCheck = false;
-        console.log('[Updater] Triggering automatic version check on startup...');
-        try {
-            await ipcRenderer.invoke('app:check-for-updates', false);
-        } catch (err) {
-            console.error('Failed auto version check on startup:', err);
-        }
-    }, 5000);
+    if (!options?.skipStartupAutoCheck) {
+        autoCheckTimer = setTimeout(async () => {
+            autoCheckTimer = null;
+            isManualCheck = false;
+            console.log('[Updater] Triggering automatic version check on startup...');
+            try {
+                await ipcRenderer.invoke('app:check-for-updates', false);
+            } catch (err) {
+                console.error('Failed auto version check on startup:', err);
+            }
+        }, 5000);
+    }
 }

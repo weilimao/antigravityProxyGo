@@ -33,6 +33,9 @@ var (
 )
 
 func isIgnoredTelemetry(path string) bool {
+	if isV1InternalTelemetryEndpoint(path) {
+		return true
+	}
 	// 如果是真实的模型请求或 Agent 请求，即使包含 v1internal 也不应被忽略
 	if isRealModelRequest(path) || isAgentRequest(path) {
 		return false

@@ -21,10 +21,7 @@ func isV1InternalTelemetryEndpoint(targetPath string) bool {
 	if !strings.Contains(p, "v1internal") {
 		return false
 	}
-	return strings.Contains(p, "recordcodeassistmetrics") ||
-		strings.Contains(p, "recordmetrics") ||
-		strings.Contains(p, "reportmetrics") ||
-		strings.Contains(p, "logevent")
+	return hasCommonTelemetryAction(p)
 }
 
 // shouldRouteV1InternalThroughPool 判定当前请求是否应当分配号池账号进行转发。

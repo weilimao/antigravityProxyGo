@@ -13,6 +13,32 @@ import state from './dashboardState';
 import i18n from '../shared/i18n';
 import { renderNvidiaAccountQuota, renderGrokAccountQuota, renderWorkBuddyAccountQuota, renderOpenCodeAccountQuota, isDomesticWorkBuddyAccount, getRelativeResetTime, formatCooldownTime } from './accountCardHelpers';
 import { updateAggregateQuotaUI } from './aggregateQuotaUI';
+import { resolveBucketPercent, formatQuotaPercent } from './quotaPercentUtils';
+
+// 构建单个配额进度条 DOM 行（供分组与非分组路径复用）
+function createQuotaBarRow(b: any, resetStr: string | null, rowClass: string): HTMLDivElement {
+    const pct = resolveBucketPercent(b);
+    const pctText = formatQuotaPercent(pct);
+    const barColor = pct > 50
+        ? 'bg-emerald-500'
+        : pct > 20
+            ? 'bg-amber-400'
+            : 'bg-red-500';
+
+    const row = document.createElement('div');
+    row.className = rowClass;
+    row.innerHTML = `
+        <div class="flex justify-between items-center">
+            <span class="text-[10px] text-outline dark:text-outline-variant truncate max-w-[70%]" title="${b.modelId}">${b.modelId}</span>
+            <span class="text-[10px] font-bold text-on-surface dark:text-white">${pctText}%</span>
+        </div>
+        <div class="h-1.5 bg-outline-variant/20 dark:bg-white/10 rounded-full overflow-hidden">
+            <div class="h-full ${barColor} rounded-full transition-all duration-700" style="width: ${pctText}%"></div>
+        </div>
+        ${resetStr ? `<span class="text-[9px] text-outline/50 mt-0.5">${resetStr}</span>` : ''}
+    `;
+    return row;
+}
 
 // Render account quota progress bars
 export function renderQuotaBars(containerEl: HTMLElement | null, buckets: any[], cooldowns: any = {}) {
@@ -130,60 +156,20 @@ export function renderQuotaBars(containerEl: HTMLElement | null, buckets: any[],
             groupContainer.appendChild(groupTitle);
 
             groupBuckets.forEach(b => {
-                const pct = b.remainPercent;
-                const barColor = pct > 50
-                    ? 'bg-emerald-500'
-                    : pct > 20
-                        ? 'bg-amber-400'
-                        : 'bg-red-500';
-
                 const resetStr = b.resetTime
                     ? getRelativeResetTime(b.resetTime)
                     : null;
-
-                const row = document.createElement('div');
-                row.className = 'flex flex-col gap-0.5 mt-1';
-                row.innerHTML = `
-                    <div class="flex justify-between items-center">
-                        <span class="text-[10px] text-outline dark:text-outline-variant truncate max-w-[70%]" title="${b.modelId}">${b.modelId}</span>
-                        <span class="text-[10px] font-bold text-on-surface dark:text-white">${pct}%</span>
-                    </div>
-                    <div class="h-1.5 bg-outline-variant/20 dark:bg-white/10 rounded-full overflow-hidden">
-                        <div class="h-full ${barColor} rounded-full transition-all duration-700" style="width: ${pct}%"></div>
-                    </div>
-                    ${resetStr ? `<span class="text-[9px] text-outline/50 mt-0.5">${resetStr}</span>` : ''}
-                `;
-                groupContainer.appendChild(row);
+                groupContainer.appendChild(createQuotaBarRow(b, resetStr, 'flex flex-col gap-0.5 mt-1'));
             });
 
             containerEl.appendChild(groupContainer);
         });
     } else {
         buckets.forEach(b => {
-            const pct = b.remainPercent;
-            const barColor = pct > 50
-                ? 'bg-emerald-500'
-                : pct > 20
-                    ? 'bg-amber-400'
-                    : 'bg-red-500';
-
             const resetStr = b.resetTime
-                ? new Date(b.resetTime).toLocaleString()
+                ? `${isZH ? '重置于: ' : 'Reset at: '}${new Date(b.resetTime).toLocaleString()}`
                 : null;
-
-            const row = document.createElement('div');
-            row.className = 'flex flex-col gap-0.5';
-            row.innerHTML = `
-                <div class="flex justify-between items-center">
-                    <span class="text-[10px] text-outline dark:text-outline-variant truncate max-w-[70%]" title="${b.modelId}">${b.modelId}</span>
-                    <span class="text-[10px] font-bold text-on-surface dark:text-white">${pct}%</span>
-                </div>
-                <div class="h-1.5 bg-outline-variant/20 dark:bg-white/10 rounded-full overflow-hidden">
-                    <div class="h-full ${barColor} rounded-full transition-all duration-700" style="width: ${pct}%"></div>
-                </div>
-                ${resetStr ? `<span class="text-[9px] text-outline/50 mt-0.5">${isZH ? '重置于: ' : 'Reset at: '}${resetStr}</span>` : ''}
-            `;
-            containerEl.appendChild(row);
+            containerEl.appendChild(createQuotaBarRow(b, resetStr, 'flex flex-col gap-0.5'));
         });
     }
 }

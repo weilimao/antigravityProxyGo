@@ -76,18 +76,22 @@ func TestAICodeGuard_GuestBlocksTelemetryAndUserSettings(t *testing.T) {
 func TestAICodeGuard_RotatesTrackingHeadersOnFailover(t *testing.T) {
 	var mu sync.Mutex
 	type seenReq struct {
-		auth, reqID, promptID, trajID string
+		auth, reqID, promptID, trajID, track string
+		hasTrack                             bool
 	}
 	var seen []seenReq
 
 	rt := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		mu.Lock()
 		idx := len(seen)
+		trackVal, hasTrack := getHeaderCaseInsensitive(req.Header, "X-Aicode-Account-Track")
 		seen = append(seen, seenReq{
 			auth:     req.Header.Get("Authorization"),
 			reqID:    req.Header.Get("X-Aicode-Request-Id"),
 			promptID: req.Header.Get("X-Aicode-Prompt-Id"),
 			trajID:   req.Header.Get("X-Aicode-Trajectory-Id"),
+			track:    trackVal,
+			hasTrack: hasTrack,
 		})
 		mu.Unlock()
 
@@ -115,6 +119,7 @@ func TestAICodeGuard_RotatesTrackingHeadersOnFailover(t *testing.T) {
 	req.Header.Set("X-Aicode-Request-Id", "orig-req-id")
 	req.Header.Set("X-Aicode-Prompt-Id", "orig-prompt-id")
 	req.Header.Set("X-Aicode-Trajectory-Id", "orig-traj-id")
+	req.Header.Set("X-Aicode-Account-Track", "consumer")
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req.WithContext(context.Background()))
@@ -130,8 +135,54 @@ func TestAICodeGuard_RotatesTrackingHeadersOnFailover(t *testing.T) {
 	if seen[0].auth == seen[1].auth {
 		t.Fatalf("expected pool failover to switch Authorization token, stayed %q", seen[0].auth)
 	}
+	if !seen[0].hasTrack || seen[0].track != "consumer" {
+		t.Fatalf("expected attempt 0 to preserve consumer track header, got has=%v track=%q", seen[0].hasTrack, seen[0].track)
+	}
+	if seen[1].hasTrack {
+		t.Fatalf("expected X-Aicode-Account-Track stripped on failover retry, got %q", seen[1].track)
+	}
 	if seen[1].reqID == "orig-req-id" || seen[1].promptID == "orig-prompt-id" || seen[1].trajID == "orig-traj-id" {
 		t.Fatalf("expected X-Aicode-* headers rotated on retry, got %+v", seen[1])
+	}
+}
+
+func TestAICodeGuard_AccountTrackSanitization(t *testing.T) {
+	// 1. 首轮已登录态携带非 consumer 轨道（如 business）经消费池转发 -> 必须剥离
+	h1 := http.Header{
+		"X-Aicode-Account-Track": []string{"business"},
+		"X-Aicode-Request-Id":    []string{"keep-req-id"},
+	}
+	rotateAICodeTracingHeaders(h1, 0, true, true)
+	if _, exists := getHeaderCaseInsensitive(h1, "X-Aicode-Account-Track"); exists {
+		t.Fatalf("expected non-consumer track stripped on attempt 0, got %v", h1)
+	}
+	if h1.Get("X-Aicode-Request-Id") != "keep-req-id" {
+		t.Fatalf("expected X-Aicode-Request-Id preserved on attempt 0 logged-in, got %q", h1.Get("X-Aicode-Request-Id"))
+	}
+
+	// 2. 免登代发 (!isGoogleAuth) 且原始头部为非规范小写 key -> 必须剥离轨道头并干净轮换 UUID 头
+	h2 := http.Header{
+		"x-aicode-account-track": []string{"consumer"},
+		"x-aicode-request-id":    []string{"guest-req-id"},
+	}
+	rotateAICodeTracingHeaders(h2, 0, true, false)
+	if _, exists := getHeaderCaseInsensitive(h2, "X-Aicode-Account-Track"); exists {
+		t.Fatalf("expected X-Aicode-Account-Track stripped in guest pool mode, got %v", h2)
+	}
+	if _, hasLower := h2["x-aicode-request-id"]; hasLower {
+		t.Fatalf("expected lowercase x-aicode-request-id replaced cleanly, got %v", h2)
+	}
+	if got := h2.Get("X-Aicode-Request-Id"); got == "" || got == "guest-req-id" {
+		t.Fatalf("expected X-Aicode-Request-Id rotated in guest mode, got %q", got)
+	}
+
+	// 3. 直连模式 (hasPoolAccount=false) -> 零干预，原样保留
+	h3 := http.Header{
+		"X-Aicode-Account-Track": []string{"business"},
+	}
+	rotateAICodeTracingHeaders(h3, 0, false, true)
+	if got := h3.Get("X-Aicode-Account-Track"); got != "business" {
+		t.Fatalf("expected direct mode to preserve X-Aicode-Account-Track, got %q", got)
 	}
 }
 

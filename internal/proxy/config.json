@@ -4,6 +4,7 @@
   "isInterceptMode": false,
   "autoStart": false,
   "silentStart": false,
+  "retryEnabled": false,
   "maxRetries": 0,
   "maxRetryDelay": 0,
   "relayEnabled": false,
@@ -71,5 +72,12 @@
     "retryCodes": null,
     "switchCooldownSecs": 0,
     "maxRetries": 0
+  },
+  "idleCompact": {
+    "enabled": false,
+    "idleThresholdSecs": 0,
+    "minContextTokens": 0,
+    "summaryModel": "",
+    "keepRecentTurns": 0
   }
 }

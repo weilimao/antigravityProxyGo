@@ -10,6 +10,7 @@
  */
 import state from './dashboardState';
 import i18n from '../shared/i18n';
+import { resolveBucketPercent, formatQuotaPercent } from './quotaPercentUtils';
 
 function getFamilyLifetimeTokens(stats: any, isGemini: boolean): number {
     if (!stats || !stats.models) return 0;
@@ -233,7 +234,7 @@ export function updateAggregateQuotaUI() {
                 });
                 
                 if (bucket) {
-                    const percent = typeof bucket.remainPercent === 'number' ? bucket.remainPercent : (bucket.remainingFraction * 100);
+                    const percent = resolveBucketPercent(bucket);
                     sums[cat.key].sum += percent;
                     sums[cat.key].count += 1;
                 }
@@ -270,7 +271,8 @@ export function updateAggregateQuotaUI() {
         }
 
         if (data.count > 0) {
-            const avgPercent = Math.round(data.sum / data.count);
+            const avgPercent = data.sum / data.count;
+            const avgPercentText = formatQuotaPercent(avgPercent);
             
             let colorClass = 'bg-emerald-500';
             let textClass = 'text-emerald-500 dark:text-emerald-400';
@@ -285,10 +287,10 @@ export function updateAggregateQuotaUI() {
             cell.innerHTML = `
                 <div class="flex justify-between text-[11px] font-semibold items-center">
                     <span class="text-on-surface dark:text-white truncate pr-1" title="${cat.group} - ${cat.modelId}">${displayLabel}</span>
-                    <span class="${textClass} font-bold">${avgPercent}%</span>
+                    <span class="${textClass} font-bold">${avgPercentText}%</span>
                 </div>
                 <div class="w-full h-1 bg-outline-variant/20 dark:bg-white/5 rounded-full overflow-hidden">
-                    <div class="${colorClass} h-full transition-all duration-300" style="width: ${avgPercent}%;"></div>
+                    <div class="${colorClass} h-full transition-all duration-300" style="width: ${avgPercentText}%;"></div>
                 </div>
             `;
         } else {

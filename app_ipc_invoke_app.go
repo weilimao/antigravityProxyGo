@@ -23,20 +23,42 @@ func (a *App) handleAppInvokeIPC(channel string, args []interface{}) (string, bo
 
 	switch channel {
 	case "app:check-for-updates":
+		if downloading, percent, downloaded, total := a.updateMgr.IsDownloading(); downloading {
+			wailsRuntime.EventsEmit(a.ctx, "app:download-progress", map[string]interface{}{
+				"percent":    percent,
+				"downloaded": downloaded,
+				"total":      total,
+			})
+			return marshalResponse(map[string]interface{}{
+				"hasUpdate":   true,
+				"downloading": true,
+			})
+		}
+
 		hasUpdate, release, err := a.updateMgr.CheckForUpdates()
 		if err != nil {
 			return marshalResponse(map[string]interface{}{"error": err.Error()})
 		}
 
 		if hasUpdate {
-			wailsRuntime.EventsEmit(a.ctx, "app:update-available", map[string]interface{}{
-				"currentVersion": appVersion,
-				"latestVersion":  release.TagName,
-				"releaseNotes":   release.Body,
-				"downloadUrl":    release.HTMLURL,
-				"assets":         release.Assets,
-			})
+			if cachedPath, ok := a.updateMgr.GetCachedInstaller(release); ok {
+				wailsRuntime.EventsEmit(a.ctx, "app:update-ready-to-install", map[string]interface{}{
+					"currentVersion": appVersion,
+					"latestVersion":  release.TagName,
+					"releaseNotes":   release.Body,
+					"filePath":       cachedPath,
+				})
+			} else {
+				wailsRuntime.EventsEmit(a.ctx, "app:update-available", map[string]interface{}{
+					"currentVersion": appVersion,
+					"latestVersion":  release.TagName,
+					"releaseNotes":   release.Body,
+					"downloadUrl":    release.HTMLURL,
+					"assets":         release.Assets,
+				})
+			}
 		} else {
+			a.updateMgr.CleanupStaleInstallers()
 			wailsRuntime.EventsEmit(a.ctx, "app:update-not-available", map[string]interface{}{
 				"currentVersion": appVersion,
 			})
@@ -49,8 +71,14 @@ func (a *App) handleAppInvokeIPC(channel string, args []interface{}) (string, bo
 			bytesAssets, _ := json.Marshal(args[0])
 			_ = json.Unmarshal(bytesAssets, &assets)
 		}
+		tagName := ""
+		if len(args) > 1 {
+			if s, ok := args[1].(string); ok {
+				tagName = s
+			}
+		}
 
-		destPath, err := a.updateMgr.DownloadUpdate(assets, func(percent int, downloaded, total int64) {
+		destPath, err := a.updateMgr.DownloadUpdateWithVersion(tagName, assets, func(percent int, downloaded, total int64) {
 			wailsRuntime.EventsEmit(a.ctx, "app:download-progress", map[string]interface{}{
 				"percent":    percent,
 				"downloaded": downloaded,

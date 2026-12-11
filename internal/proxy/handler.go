@@ -79,9 +79,10 @@ type ProxyHandler struct {
 	getRetryEnabled func() bool
 
 	// 远程中继转发相关
-	getRemoteRelay func() RemoteRelayInterface
-	remoteClient   *http.Client
-	remoteClientMu sync.Mutex
+	getRemoteRelay    func() RemoteRelayInterface
+	remoteClient      *http.Client
+	remoteH2Transport *http.Transport
+	remoteClientMu    sync.Mutex
 
 	// 流式 SSE 心跳/帧缓冲可选覆盖参数（零值采用默认 10s / 256KB，主要便于确定性测试注入）
 	sseHeartbeatInterval time.Duration
@@ -242,99 +243,6 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 使用可配置的请求体大小限制，防止异常大请求体导致内存暴涨
-	maxBodyBytes := int64(50 * 1024 * 1024) // 默认 50MB
-	if h.getMaxRequestBodyBytes != nil {
-		if configured := h.getMaxRequestBodyBytes(); configured > 0 {
-			maxBodyBytes = configured
-		}
-	}
-	bodyReadStart := time.Now()
-	rawBodyBytes, err := readLimitedBodyWithPool(r.Body, maxBodyBytes)
-	if err != nil {
-		http.Error(w, "Failed to read request body", http.StatusInternalServerError)
-		return
-	}
-	r.Body.Close()
-
-	// 若入站请求头声明 Content-Encoding: gzip (如 Antigravity v2.37.0+ 的 gzipWrapper)，
-	// 先执行有界解压得到明文 JSON 供后续 project 捕获、Session 提取与跨号改写使用；
-	// 在出站前再由 encodeOutboundRequestBody 按是否改写决定原样透传或重压缩。
-	bodyBytes := rawBodyBytes
-	var plainBaseline []byte
-	inboundGzip := len(rawBodyBytes) > 0 && hasGzipContentEncoding(r.Header)
-	if inboundGzip {
-		decompressed, errDecomp := decompressGzipLimited(rawBodyBytes, maxBodyBytes)
-		if errDecomp != nil {
-			if errors.Is(errDecomp, errDecompressedBodyTooLarge) {
-				http.Error(w, "Decompressed request body exceeds maximum limit", http.StatusRequestEntityTooLarge)
-				return
-			}
-			if h.logFn != nil {
-				h.logFn(fmt.Sprintf("⚠️ [Gzip 解压回退] 请求声明 gzip 但解压失败，按原始字节透传: %v", errDecomp))
-			}
-			inboundGzip = false
-		} else {
-			bodyBytes = decompressed
-			plainBaseline = bytes.Clone(decompressed)
-		}
-	}
-
-	// 对来自 18444 第三方中继或新版 IDE 插件的流式接口注入自定义提示词前缀 (官方原生 Antigravity 客户端保持原始载荷透传)
-	if (relayUserID != "" || isNewIDEPlugin(r.Header.Get("User-Agent"))) && h.SettingsMgr != nil && len(bodyBytes) > 0 && isRealModelRequest(r.URL.Path) {
-		isStreaming := strings.Contains(r.URL.Path, "streamGenerateContent") || strings.Contains(r.URL.RawQuery, "alt=sse")
-		if isStreaming {
-			prefix := h.SettingsMgr.GetPromptPrefix()
-			if prefix != "" {
-				bodyBytes = injectPromptPrefix(bodyBytes, prefix)
-			}
-		}
-	}
-
-	// 工具声明清洗：对来自 18444 第三方中继或新版 IDE 插件的模型请求清洗 tools 中的 JSON Schema，
-	// 防止客户端的工具参数触发 MALFORMED_FUNCTION_CALL。官方原生 Antigravity 客户端保持原始请求体透传。
-	if (relayUserID != "" || isNewIDEPlugin(r.Header.Get("User-Agent"))) && len(bodyBytes) > 0 && isRealModelRequest(r.URL.Path) {
-		bodyBytes = cleanToolDeclarationsInBody(bodyBytes)
-	}
-
-	// 诊断计时：如果请求体读取超过 1 秒，输出警告日志定位 IDE 端慢发送问题
-	bodyReadMs := time.Since(bodyReadStart).Milliseconds()
-	overallMs := time.Since(startTime).Milliseconds()
-	if bodyReadMs > 1000 || overallMs > 2000 {
-		if h.logFn != nil {
-			h.logFn(fmt.Sprintf("⏱️ [诊断计时] %s %s%s | 请求体读取: %dms (大小: %d bytes) | ServeHTTP 总耗时: %dms",
-				r.Method, r.Host, r.URL.Path, bodyReadMs, len(bodyBytes), overallMs))
-		}
-	}
-
-	// Capture active project from request body (仅捕获非 Mock/非默认占位项目，且仅绑定至匹配的真实入站 Token 所属账号)
-	if len(bodyBytes) > 0 {
-		var bodyJson struct {
-			Project string `json:"project"`
-		}
-		if json.Unmarshal(bodyBytes, &bodyJson) == nil && !isMockOrSharedDefaultProject(bodyJson.Project) {
-			email := ""
-			authHeader := r.Header.Get("Authorization")
-			if strings.HasPrefix(authHeader, "Bearer ") && h.accountMgr != nil {
-				token := strings.TrimSpace(authHeader[7:])
-				for _, acc := range h.accountMgr.GetRawAccounts() {
-					if acc.GetAccessToken() == token {
-						email = acc.Email
-						break
-					}
-				}
-			}
-			if email != "" {
-				if h.logFn != nil {
-					h.logFn(fmt.Sprintf("🛡️ Captured project ID '%s' for %s", bodyJson.Project, email))
-				}
-				if h.setCapturedProject != nil {
-					h.setCapturedProject(email, bodyJson.Project)
-				}
-			}
-		}
-	}
-
 	targetHost := "cloudcode-pa.googleapis.com"
 	// 动态嗅探官方原生客户端版本号与 CL 构建号（无感自动学习并对齐号池指纹）
 	inboundUA := r.Header.Get("User-Agent")
@@ -431,6 +339,116 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// 已登录 Google 账号 (ya29.)，跳过拦截透传至上游
+		}
+	}
+
+	// 二进制 gRPC 请求（含 StreamVoice 等双向流）必须在读取 r.Body 之前直接进入全双工流式透传，
+	// 严禁先调用 readLimitedBodyWithPool 等待客户端 EOF，否则双向流会无限阻塞。
+	if isGRPCRequest(r) {
+		if relayUserID != "" && h.relayQuotaCheck != nil {
+			if err := h.relayQuotaCheck(relayUserID, relayAPIKeyID, "grpc-stream"); err != nil {
+				if h.logFn != nil {
+					h.logFn(fmt.Sprintf("⛔ Relay Quota Exceeded for %s: %v", relayUserID, err))
+				}
+				writeGRPCStatusResponse(w, "8", err.Error())
+				return
+			}
+		}
+		useRemoteRelay := isRelayConnected && relayUserID == ""
+		h.serveGRPCStream(w, r, targetHost, targetPath, startTime, useRemoteRelay, relayUserID, relayAPIKeyID)
+		return
+	}
+
+	// 使用可配置的请求体大小限制，防止异常大请求体导致内存暴涨
+	maxBodyBytes := int64(50 * 1024 * 1024) // 默认 50MB
+	if h.getMaxRequestBodyBytes != nil {
+		if configured := h.getMaxRequestBodyBytes(); configured > 0 {
+			maxBodyBytes = configured
+		}
+	}
+	bodyReadStart := time.Now()
+	rawBodyBytes, err := readLimitedBodyWithPool(r.Body, maxBodyBytes)
+	if err != nil {
+		http.Error(w, "Failed to read request body", http.StatusInternalServerError)
+		return
+	}
+	r.Body.Close()
+
+	// 若入站请求头声明 Content-Encoding: gzip (如 Antigravity v2.37.0+ 的 gzipWrapper)，
+	// 先执行有界解压得到明文 JSON 供后续 project 捕获、Session 提取与跨号改写使用；
+	// 在出站前再由 encodeOutboundRequestBody 按是否改写决定原样透传或重压缩。
+	bodyBytes := rawBodyBytes
+	var plainBaseline []byte
+	inboundGzip := len(rawBodyBytes) > 0 && hasGzipContentEncoding(r.Header)
+	if inboundGzip {
+		decompressed, errDecomp := decompressGzipLimited(rawBodyBytes, maxBodyBytes)
+		if errDecomp != nil {
+			if errors.Is(errDecomp, errDecompressedBodyTooLarge) {
+				http.Error(w, "Decompressed request body exceeds maximum limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if h.logFn != nil {
+				h.logFn(fmt.Sprintf("⚠️ [Gzip 解压回退] 请求声明 gzip 但解压失败，按原始字节透传: %v", errDecomp))
+			}
+			inboundGzip = false
+		} else {
+			bodyBytes = decompressed
+			plainBaseline = bytes.Clone(decompressed)
+		}
+	}
+
+	// 对来自 18444 第三方中继或新版 IDE 插件的流式接口注入自定义提示词前缀 (官方原生 Antigravity 客户端保持原始载荷透传)
+	if (relayUserID != "" || isNewIDEPlugin(r.Header.Get("User-Agent"))) && h.SettingsMgr != nil && len(bodyBytes) > 0 && isRealModelRequest(r.URL.Path) {
+		isStreaming := strings.Contains(r.URL.Path, "streamGenerateContent") || strings.Contains(r.URL.RawQuery, "alt=sse")
+		if isStreaming {
+			prefix := h.SettingsMgr.GetPromptPrefix()
+			if prefix != "" {
+				bodyBytes = injectPromptPrefix(bodyBytes, prefix)
+			}
+		}
+	}
+
+	// 工具声明清洗：对来自 18444 第三方中继或新版 IDE 插件的模型请求清洗 tools 中的 JSON Schema，
+	// 防止客户端的工具参数触发 MALFORMED_FUNCTION_CALL。官方原生 Antigravity 客户端保持原始请求体透传。
+	if (relayUserID != "" || isNewIDEPlugin(r.Header.Get("User-Agent"))) && len(bodyBytes) > 0 && isRealModelRequest(r.URL.Path) {
+		bodyBytes = cleanToolDeclarationsInBody(bodyBytes)
+	}
+
+	// 诊断计时：如果请求体读取超过 1 秒，输出警告日志定位 IDE 端慢发送问题
+	bodyReadMs := time.Since(bodyReadStart).Milliseconds()
+	overallMs := time.Since(startTime).Milliseconds()
+	if bodyReadMs > 1000 || overallMs > 2000 {
+		if h.logFn != nil {
+			h.logFn(fmt.Sprintf("⏱️ [诊断计时] %s %s%s | 请求体读取: %dms (大小: %d bytes) | ServeHTTP 总耗时: %dms",
+				r.Method, r.Host, r.URL.Path, bodyReadMs, len(bodyBytes), overallMs))
+		}
+	}
+
+	// Capture active project from request body (仅捕获非 Mock/非默认占位项目，且仅绑定至匹配的真实入站 Token 所属账号)
+	if len(bodyBytes) > 0 {
+		var bodyJson struct {
+			Project string `json:"project"`
+		}
+		if json.Unmarshal(bodyBytes, &bodyJson) == nil && !isMockOrSharedDefaultProject(bodyJson.Project) {
+			email := ""
+			authHeader := r.Header.Get("Authorization")
+			if strings.HasPrefix(authHeader, "Bearer ") && h.accountMgr != nil {
+				token := strings.TrimSpace(authHeader[7:])
+				for _, acc := range h.accountMgr.GetRawAccounts() {
+					if acc.GetAccessToken() == token {
+						email = acc.Email
+						break
+					}
+				}
+			}
+			if email != "" {
+				if h.logFn != nil {
+					h.logFn(fmt.Sprintf("🛡️ Captured project ID '%s' for %s", bodyJson.Project, email))
+				}
+				if h.setCapturedProject != nil {
+					h.setCapturedProject(email, bodyJson.Project)
+				}
+			}
 		}
 	}
 

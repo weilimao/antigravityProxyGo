@@ -1,6 +1,8 @@
 package update
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +35,17 @@ type GitHubRelease struct {
 
 type ProgressCallback func(percent int, downloaded, total int64)
 
+type DownloadedMetadata struct {
+	Version   string `json:"version"`
+	TagName   string `json:"tag_name"`
+	AssetName string `json:"asset_name"`
+	FilePath  string `json:"file_path"`
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+}
+
+const downloadedMetadataFile = "latest_update.meta.json"
+
 type Manager struct {
 	sync.Mutex
 	currentVersion string
@@ -40,6 +53,10 @@ type Manager struct {
 	owner          string
 	repo           string
 	isDownloading  bool
+	lastPercent    int
+	lastDownloaded int64
+	lastTotal      int64
+	downloadingTag string
 }
 
 func NewManager(version, tempDir string) *Manager {
@@ -178,17 +195,142 @@ func (m *Manager) findPlatformAsset(assets []ReleaseAsset) *ReleaseAsset {
 }
 
 func (m *Manager) DownloadUpdate(assets []ReleaseAsset, progress ProgressCallback) (string, error) {
+	return m.DownloadUpdateWithVersion("", assets, progress)
+}
+
+func (m *Manager) IsDownloading() (bool, int, int64, int64) {
+	m.Lock()
+	defer m.Unlock()
+	return m.isDownloading, m.lastPercent, m.lastDownloaded, m.lastTotal
+}
+
+func (m *Manager) metadataPath() string {
+	return filepath.Join(m.tempDir, downloadedMetadataFile)
+}
+
+func (m *Manager) readMetadata() (*DownloadedMetadata, error) {
+	data, err := os.ReadFile(m.metadataPath())
+	if err != nil {
+		return nil, err
+	}
+	var meta DownloadedMetadata
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return nil, err
+	}
+	return &meta, nil
+}
+
+func (m *Manager) writeMetadata(meta DownloadedMetadata) error {
+	data, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	metaPath := m.metadataPath()
+	tmpPath := metaPath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return err
+	}
+	_ = os.Remove(metaPath)
+	if err := os.Rename(tmpPath, metaPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func computeFileSHA256(filePath string) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func (m *Manager) GetCachedInstaller(release *GitHubRelease) (string, bool) {
+	if release == nil {
+		return "", false
+	}
+	targetVersion := cleanVersion(release.TagName)
+	if targetVersion == "" {
+		return "", false
+	}
+	asset := m.findPlatformAsset(release.Assets)
+	if asset == nil {
+		return "", false
+	}
+	meta, err := m.readMetadata()
+	if err != nil {
+		return "", false
+	}
+	if cleanVersion(meta.TagName) != targetVersion && cleanVersion(meta.Version) != targetVersion {
+		return "", false
+	}
+	if meta.AssetName != asset.Name {
+		return "", false
+	}
+	destPath := filepath.Join(m.tempDir, asset.Name)
+	stat, err := os.Stat(destPath)
+	if err != nil || stat.IsDir() || stat.Size() <= 0 {
+		return "", false
+	}
+	if asset.Size > 0 && stat.Size() != asset.Size {
+		return "", false
+	}
+	if meta.Size > 0 && stat.Size() != meta.Size {
+		return "", false
+	}
+	if meta.SHA256 != "" {
+		actualHash, err := computeFileSHA256(destPath)
+		if err != nil || actualHash != meta.SHA256 {
+			return "", false
+		}
+	}
+	return destPath, true
+}
+
+func (m *Manager) CleanupStaleInstallers() {
+	m.Lock()
+	downloading := m.isDownloading
+	m.Unlock()
+	if downloading {
+		return
+	}
+
+	meta, err := m.readMetadata()
+	if err != nil {
+		return
+	}
+	if meta.Version == "" || !isNewerVersion(m.currentVersion, meta.Version) {
+		if meta.AssetName != "" {
+			_ = os.Remove(filepath.Join(m.tempDir, meta.AssetName))
+		}
+		_ = os.Remove(m.metadataPath())
+	}
+}
+
+func (m *Manager) DownloadUpdateWithVersion(tagName string, assets []ReleaseAsset, progress ProgressCallback) (string, error) {
 	m.Lock()
 	if m.isDownloading {
 		m.Unlock()
 		return "", errors.New("下载已经在进行中")
 	}
 	m.isDownloading = true
+	m.lastPercent = 0
+	m.lastDownloaded = 0
+	m.lastTotal = 0
+	m.downloadingTag = tagName
 	m.Unlock()
 
 	defer func() {
 		m.Lock()
 		m.isDownloading = false
+		m.downloadingTag = ""
 		m.Unlock()
 	}()
 
@@ -198,7 +340,9 @@ func (m *Manager) DownloadUpdate(assets []ReleaseAsset, progress ProgressCallbac
 	}
 
 	destPath := filepath.Join(m.tempDir, asset.Name)
+	partPath := destPath + ".part"
 	_ = os.MkdirAll(m.tempDir, 0755)
+	_ = os.Remove(partPath)
 
 	// Download file
 	req, err := http.NewRequest("GET", asset.BrowserDownloadURL, nil)
@@ -223,12 +367,16 @@ func (m *Manager) DownloadUpdate(assets []ReleaseAsset, progress ProgressCallbac
 		totalBytes = asset.Size
 	}
 
-	out, err := os.OpenFile(destPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0755)
+	out, err := os.OpenFile(partPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0755)
 	if err != nil {
 		return "", err
 	}
-	defer out.Close()
+	cleanupPart := func() {
+		_ = out.Close()
+		_ = os.Remove(partPath)
+	}
 
+	hasher := sha256.New()
 	buffer := make([]byte, 32*1024)
 	var downloaded int64 = 0
 
@@ -238,16 +386,31 @@ func (m *Manager) DownloadUpdate(assets []ReleaseAsset, progress ProgressCallbac
 			nw, ew := out.Write(buffer[0:nr])
 			if nw > 0 {
 				downloaded += int64(nw)
+				_, _ = hasher.Write(buffer[0:nw])
 			}
 			if ew != nil {
+				cleanupPart()
 				return "", ew
 			}
 			if nr != nw {
+				cleanupPart()
 				return "", io.ErrShortWrite
 			}
 
+			percent := 0
+			if totalBytes > 0 {
+				percent = int(math.Round(float64(downloaded) / float64(totalBytes) * 100.0))
+				if percent > 100 {
+					percent = 100
+				}
+			}
+			m.Lock()
+			m.lastPercent = percent
+			m.lastDownloaded = downloaded
+			m.lastTotal = totalBytes
+			m.Unlock()
+
 			if totalBytes > 0 && progress != nil {
-				percent := int(math.Round(float64(downloaded) / float64(totalBytes) * 100.0))
 				progress(percent, downloaded, totalBytes)
 			}
 		}
@@ -255,8 +418,45 @@ func (m *Manager) DownloadUpdate(assets []ReleaseAsset, progress ProgressCallbac
 			if er == io.EOF {
 				break
 			}
+			cleanupPart()
 			return "", er
 		}
+	}
+
+	if downloaded <= 0 {
+		cleanupPart()
+		return "", errors.New("下载内容为空")
+	}
+	if resp.ContentLength > 0 && downloaded != resp.ContentLength {
+		cleanupPart()
+		return "", fmt.Errorf("下载文件不完整: 预期 %d 字节，实际 %d 字节", resp.ContentLength, downloaded)
+	}
+	if asset.Size > 0 && downloaded != asset.Size {
+		cleanupPart()
+		return "", fmt.Errorf("下载文件大小校验失败: 预期 %d 字节，实际 %d 字节", asset.Size, downloaded)
+	}
+
+	if err := out.Close(); err != nil {
+		_ = os.Remove(partPath)
+		return "", err
+	}
+	_ = os.Remove(destPath)
+	if err := os.Rename(partPath, destPath); err != nil {
+		_ = os.Remove(partPath)
+		return "", err
+	}
+
+	meta := DownloadedMetadata{
+		Version:   cleanVersion(tagName),
+		TagName:   strings.TrimSpace(tagName),
+		AssetName: asset.Name,
+		FilePath:  destPath,
+		Size:      downloaded,
+		SHA256:    hex.EncodeToString(hasher.Sum(nil)),
+	}
+	if err := m.writeMetadata(meta); err != nil {
+		_ = os.Remove(destPath)
+		return "", fmt.Errorf("保存更新元数据失败: %w", err)
 	}
 
 	return destPath, nil
