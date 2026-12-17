@@ -476,7 +476,7 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	modelMatch := reModelInPath.FindStringSubmatch(targetPath)
 	if len(modelMatch) > 1 {
 		currentModel = modelMatch[1]
-	} else if strings.Contains(strings.ToLower(targetPath), "generatecontent") {
+	} else if isRealModelRequest(targetPath) {
 		currentModel = "antigravity-core"
 		if len(bodyBytes) > 0 {
 			var bodyJson struct {

@@ -35,6 +35,12 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 		"/v1internal:recordTrajectoryAnalytics",
 		"/v1internal:recordSmartchoicesFeedback",
 		"/v1internal:recordCodeAssistMetrics",
+		"/v1internal:uploadPerformanceProfile",
+		"/v1internal:reportEvent",
+		"/v1internal:reportAgentSurfaceLatency",
+		"/v1internal:reportCapsuleEvent",
+		"/v1internal:reportCapsuleHeartbeat",
+		"/v1internal:registerInteraction",
 	}
 
 	for _, ep := range telemetryPaths {
@@ -48,12 +54,27 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 		req := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+ep, bytes.NewBufferString(`{"event":{}}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer ya29.client-logged-in")
-		req.Header.Set("User-Agent", "antigravity/hub/2.39.0 (aidev_client; os_type=windows; arch=amd64; cl=1038497264)")
+		req.Header.Set("User-Agent", "antigravity/hub/2.41.1 (aidev_client; os_type=windows; arch=amd64; cl=1044616450)")
 		rec := httptest.NewRecorder()
 
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "{}" {
 			t.Fatalf("%s: expected local silent 200 {}, got %d %q", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 免登录占位态下 v1internal 用户设置写入应被本地静默拦截，防止占位 Token 泄漏
+	for _, guestWritePath := range []string{
+		"/v1internal:setUserAccountSettings",
+		"/v1internal:setUserSettings",
+	} {
+		reqGuest := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+guestWritePath, bytes.NewBufferString(`{}`))
+		reqGuest.Header.Set("Content-Type", "application/json")
+		reqGuest.Header.Set("Authorization", "Bearer mock-guest-token")
+		recGuest := httptest.NewRecorder()
+		h.ServeHTTP(recGuest, reqGuest)
+		if recGuest.Code != http.StatusOK || strings.TrimSpace(recGuest.Body.String()) != "{}" {
+			t.Fatalf("%s (guest): expected local silent 200 {}, got %d %q", guestWritePath, recGuest.Code, recGuest.Body.String())
 		}
 	}
 
@@ -63,11 +84,72 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 
 	for _, nonTelemetry := range []string{
 		"/v1internal:streamGenerateContent",
+		"/v1internal:generateText",
+		"/v1internal:tabChat",
 		"/v1internal:retrieveUserQuotaSummary",
 		"/v1internal:fetchAvailableModels",
 	} {
 		if isV1InternalTelemetryEndpoint(nonTelemetry) {
 			t.Fatalf("expected isV1InternalTelemetryEndpoint(%q) = false", nonTelemetry)
+		}
+		if isIgnoredTelemetry(nonTelemetry) && (strings.Contains(nonTelemetry, "generateText") || strings.Contains(nonTelemetry, "tabChat")) {
+			t.Fatalf("expected isIgnoredTelemetry(%q) = false for model endpoint", nonTelemetry)
+		}
+	}
+
+	for _, modelEp := range []string{
+		"/v1internal:generateText",
+		"/v1internal:tabChat",
+	} {
+		if !isRealModelRequest(modelEp) {
+			t.Fatalf("expected isRealModelRequest(%q) = true", modelEp)
+		}
+		if !shouldRouteV1InternalThroughPool(modelEp, "daily-cloudcode-pa.googleapis.com", true) {
+			t.Fatalf("expected shouldRouteV1InternalThroughPool(%q) = true", modelEp)
+		}
+	}
+}
+
+func TestV1InternalGuard_RoutesGenerateTextAndTabChatThroughPool(t *testing.T) {
+	var seenPaths []string
+	var seenAuths []string
+	rt := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		seenPaths = append(seenPaths, req.URL.Path)
+		seenAuths = append(seenAuths, req.Header.Get("Authorization"))
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"response":{"candidates":[]}}`)),
+		}, nil
+	})
+
+	h, accMgr, _ := newTestProxyHandler(t, rt)
+	accMgr.AddAccount(&account.Account{
+		ID:          "pool-v241",
+		Email:       "v241@gmail.com",
+		Provider:    "antigravity",
+		AccessToken: "ya29.pool-v241",
+		Enabled:     true,
+	})
+
+	for _, ep := range []string{"/v1internal:generateText", "/v1internal:tabChat"} {
+		req := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+ep, bytes.NewBufferString(`{"model":"gemini-3.5-flash","request":{"contents":[]}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer mock-guest-token")
+		req.Header.Set("User-Agent", "antigravity/hub/2.41.1 (aidev_client; os_type=windows; arch=amd64; cl=1044616450)")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200 OK via pool, got %d: %s", ep, rec.Code, rec.Body.String())
+		}
+	}
+
+	if len(seenPaths) != 2 {
+		t.Fatalf("expected 2 upstream hits, got %d", len(seenPaths))
+	}
+	for i, auth := range seenAuths {
+		if auth != "Bearer ya29.pool-v241" {
+			t.Fatalf("attempt %d (%s): expected pool token Bearer ya29.pool-v241, got %q", i, seenPaths[i], auth)
 		}
 	}
 }

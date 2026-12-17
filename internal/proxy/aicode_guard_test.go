@@ -45,6 +45,62 @@ func TestAICodeGuard_GuestBlocksTelemetryAndUserSettings(t *testing.T) {
 		t.Fatalf("expected silent 200 {} for usersettingsservice, got %d %q", recSettings.Code, recSettings.Body.String())
 	}
 
+	// 1b. v2.40.0 ManagementService/UpdateUserSettings (gRPC 影子配置静默 0)
+	reqUpdateSettingsGRPC := httptest.NewRequest("POST", "https://aicode.googleapis.com/google.gca.aicode.v1main.ManagementService/UpdateUserSettings", bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	reqUpdateSettingsGRPC.Header.Set("Content-Type", "application/grpc")
+	reqUpdateSettingsGRPC.Header.Set("Authorization", "Bearer ya29.real-or-guest")
+	recUpdateSettingsGRPC := httptest.NewRecorder()
+	h.ServeHTTP(recUpdateSettingsGRPC, reqUpdateSettingsGRPC)
+	if recUpdateSettingsGRPC.Code != 200 || recUpdateSettingsGRPC.Header().Get("Grpc-Status") != "0" {
+		t.Fatalf("expected silent gRPC Grpc-Status=0 for UpdateUserSettings, got %d status=%q", recUpdateSettingsGRPC.Code, recUpdateSettingsGRPC.Header().Get("Grpc-Status"))
+	}
+
+	// 1c. v2.40.0 UploadPerformanceProfile (gRPC 遥测静默 0)
+	reqPerfGRPC := httptest.NewRequest("POST", "https://aicode.googleapis.com/google.gca.aicode.v1main.JetskiService/UploadPerformanceProfile", bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	reqPerfGRPC.Header.Set("Content-Type", "application/grpc")
+	reqPerfGRPC.Header.Set("Authorization", "Bearer ya29.real-or-guest")
+	recPerfGRPC := httptest.NewRecorder()
+	h.ServeHTTP(recPerfGRPC, reqPerfGRPC)
+	if recPerfGRPC.Code != 200 || recPerfGRPC.Header().Get("Grpc-Status") != "0" {
+		t.Fatalf("expected silent gRPC Grpc-Status=0 for UploadPerformanceProfile, got %d status=%q", recPerfGRPC.Code, recPerfGRPC.Header().Get("Grpc-Status"))
+	}
+
+	// 1d. v2.41.1 新增 gRPC 遥测与用户账户设置影子静默 0
+	for _, grpcPath := range []string{
+		"/google.gca.aicode.v1main.ManagementService/SetUserAccountSettings",
+		"/google.gca.aicode.v1main.ManagementService/SetUserSettings",
+		"/google.gca.aicode.v1main.TelemetryService/ReportEvent",
+		"/google.gca.aicode.v1main.TelemetryService/ReportAgentSurfaceLatency",
+		"/google.gca.aicode.v1main.TelemetryService/ReportCapsuleEvent",
+		"/google.gca.aicode.v1main.TelemetryService/ReportCapsuleHeartbeat",
+		"/google.gca.aicode.v1main.TelemetryService/RegisterInteraction",
+	} {
+		reqV241 := httptest.NewRequest("POST", "https://aicode.googleapis.com"+grpcPath, bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+		reqV241.Header.Set("Content-Type", "application/grpc")
+		reqV241.Header.Set("Authorization", "Bearer ya29.real-or-guest")
+		recV241 := httptest.NewRecorder()
+		h.ServeHTTP(recV241, reqV241)
+		if recV241.Code != 200 || recV241.Header().Get("Grpc-Status") != "0" {
+			t.Fatalf("expected silent gRPC Grpc-Status=0 for %s, got %d status=%q", grpcPath, recV241.Code, recV241.Header().Get("Grpc-Status"))
+		}
+	}
+
+	// 1e. v2.41.1 推理路径分类覆盖 GenerateText 与 tabChat (HTTP 走号池, gRPC 不走号池)
+	for _, infPath := range []string{
+		"/v1main/aicode_content:generateText",
+		"/v1main/aicode_content:tabChat",
+	} {
+		if !isAICodeInferencePath(infPath) {
+			t.Fatalf("expected isAICodeInferencePath(%q) = true", infPath)
+		}
+		if !shouldRouteAICodeThroughPool("aicode.googleapis.com", infPath, false) {
+			t.Fatalf("expected shouldRouteAICodeThroughPool HTTP(%q) = true", infPath)
+		}
+		if shouldRouteAICodeThroughPool("aicode.googleapis.com", infPath, true) {
+			t.Fatalf("expected shouldRouteAICodeThroughPool gRPC(%q) = false", infPath)
+		}
+	}
+
 	// 2. 免登占位 Token fetchUserInfo -> 本地 Mock
 	reqUser := httptest.NewRequest("POST", "https://aicode.googleapis.com/v1internal:fetchUserInfo", bytes.NewBufferString(`{}`))
 	reqUser.Header.Set("Content-Type", "application/json")
@@ -66,6 +122,25 @@ func TestAICodeGuard_GuestBlocksTelemetryAndUserSettings(t *testing.T) {
 	}
 	if gotStatus := recGRPC.Header().Get("Grpc-Status"); gotStatus != "16" {
 		t.Fatalf("expected Grpc-Status=16 for guest gRPC block, got %q", gotStatus)
+	}
+
+	// 4. 免登占位 Token fetchQuotaStatus (HTTP JSON & gRPC PredictionService)
+	reqQuotaStatus := httptest.NewRequest("POST", "https://aicode.googleapis.com/v1main/prediction:fetchQuotaStatus", bytes.NewBufferString(`{}`))
+	reqQuotaStatus.Header.Set("Content-Type", "application/json")
+	reqQuotaStatus.Header.Set("Authorization", "Bearer mock-guest-token")
+	recQuotaStatus := httptest.NewRecorder()
+	h.ServeHTTP(recQuotaStatus, reqQuotaStatus)
+	if recQuotaStatus.Code != 200 || !strings.Contains(recQuotaStatus.Body.String(), `"remainingFraction":1.0`) {
+		t.Fatalf("expected mock quota for guest fetchQuotaStatus, got %d %q", recQuotaStatus.Code, recQuotaStatus.Body.String())
+	}
+
+	reqQuotaGRPC := httptest.NewRequest("POST", "https://aicode.googleapis.com/google.gca.aicode.v1main.PredictionService/FetchQuotaStatus", bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	reqQuotaGRPC.Header.Set("Content-Type", "application/grpc")
+	reqQuotaGRPC.Header.Set("Authorization", "Bearer mock-guest-token")
+	recQuotaGRPC := httptest.NewRecorder()
+	h.ServeHTTP(recQuotaGRPC, reqQuotaGRPC)
+	if recQuotaGRPC.Code != 200 || recQuotaGRPC.Header().Get("Grpc-Status") != "16" {
+		t.Fatalf("expected Grpc-Status=16 for guest PredictionService/FetchQuotaStatus, got %d status=%q", recQuotaGRPC.Code, recQuotaGRPC.Header().Get("Grpc-Status"))
 	}
 
 	if hits := atomic.LoadInt32(&upstreamHits); hits != 0 {

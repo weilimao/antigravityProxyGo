@@ -45,7 +45,10 @@ func isIgnoredTelemetry(path string) bool {
 
 func isRealModelRequest(path string) bool {
 	p := strings.ToLower(path)
-	return strings.Contains(p, "generatecontent") || strings.Contains(p, "predict")
+	return strings.Contains(p, "generatecontent") ||
+		strings.Contains(p, "generatetext") ||
+		strings.Contains(p, "tabchat") ||
+		strings.Contains(p, "predict")
 }
 
 func isAgentRequest(path string) bool {

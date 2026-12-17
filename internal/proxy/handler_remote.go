@@ -263,7 +263,7 @@ func (h *ProxyHandler) forwardThroughRemote(w http.ResponseWriter, r *http.Reque
 	modelMatch := reModelInPath.FindStringSubmatch(targetPath)
 	if len(modelMatch) > 1 {
 		currentModel = modelMatch[1]
-	} else if strings.Contains(strings.ToLower(targetPath), "generatecontent") {
+	} else if isRealModelRequest(targetPath) {
 		currentModel = "antigravity-core"
 		if len(bodyBytes) > 0 {
 			var bodyJson struct {
@@ -292,7 +292,7 @@ func (h *ProxyHandler) forwardThroughRemote(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	isRealModel := strings.Contains(strings.ToLower(r.URL.Path), "generatecontent") || strings.Contains(strings.ToLower(r.URL.Path), "predict")
+	isRealModel := isRealModelRequest(r.URL.Path)
 	if isRealModel && currentModel != "" && currentModel != "unknown" {
 		rate := h.statsTracker.GetPricingMgr().GetPricingForModel(currentModel)
 		nonCachedIn := inTokens - cachedTokens
@@ -319,7 +319,7 @@ func (h *ProxyHandler) forwardThroughRemote(w http.ResponseWriter, r *http.Reque
 			} else {
 				cacheStatus = "MISS"
 			}
-		} else if strings.Contains(strings.ToLower(targetPath), "generatecontent") {
+		} else if isRealModelRequest(targetPath) {
 			cacheStatus = "MISS"
 		}
 

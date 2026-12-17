@@ -33,6 +33,12 @@ var (
 		"recordtrajectoryanalytics",
 		"recordsmartchoicesfeedback",
 		"logevent",
+		"uploadperformanceprofile",
+		"reportevent",
+		"reportagentsurfacelatency",
+		"reportcapsuleevent",
+		"reportcapsuleheartbeat",
+		"registerinteraction",
 	}
 )
 
@@ -73,6 +79,8 @@ func isAICodeTelemetryOrShadowPath(targetPath string) bool {
 		"telemetryservice",
 		"/v1/usersettingsservice",
 		"setusersettings",
+		"updateusersettings",
+		"setuseraccountsettings",
 		"setcodeassistglobalusersetting",
 	} {
 		if strings.Contains(p, extra) {
@@ -89,8 +97,24 @@ func isAICodeInferencePath(targetPath string) bool {
 		strings.Contains(p, "streamgeneratecontent") ||
 		strings.Contains(p, "generatechat") ||
 		strings.Contains(p, "generatecode") ||
+		strings.Contains(p, "generatetext") ||
+		strings.Contains(p, "tabchat") ||
 		strings.Contains(p, "aicode_content") ||
-		strings.Contains(p, "predict")
+		isPredictActionPath(p)
+}
+
+// isPredictActionPath 仅匹配末尾 RPC/REST 动作名中的 predict（排除 PredictionService/prediction 等资源或服务前缀）。
+func isPredictActionPath(lowerPath string) bool {
+	pathOnly := lowerPath
+	if qIdx := strings.IndexByte(pathOnly, '?'); qIdx >= 0 {
+		pathOnly = pathOnly[:qIdx]
+	}
+	sepIdx := strings.LastIndexAny(pathOnly, "/:")
+	action := pathOnly
+	if sepIdx >= 0 && sepIdx+1 < len(pathOnly) {
+		action = pathOnly[sepIdx+1:]
+	}
+	return strings.Contains(action, "predict") && !strings.Contains(action, "prediction")
 }
 
 // shouldRouteAICodeThroughPool 判断 aicode.googleapis.com 请求是否走号池选号与切号重试。
@@ -149,7 +173,7 @@ func (h *ProxyHandler) handleAICodeGuard(w http.ResponseWriter, r *http.Request,
 			writeJSONBytes(w, http.StatusOK, buildMockUserInfoResponse())
 		case strings.Contains(p, "listexperiments"):
 			writeJSONBytes(w, http.StatusOK, buildMockExperimentsResponse())
-		case strings.Contains(p, "quota_status") || strings.Contains(p, "retrieveuserquota"):
+		case strings.Contains(p, "quota_status") || strings.Contains(p, "fetchquotastatus") || strings.Contains(p, "retrieveuserquota"):
 			mockQuota := []byte(`{"groups":[{"displayName":"Gemini Models","buckets":[{"displayName":"Five Hour Limit","remainingFraction":1.0}]}]}`)
 			writeJSONBytes(w, http.StatusOK, mockQuota)
 		default:
