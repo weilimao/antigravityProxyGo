@@ -264,6 +264,9 @@ type Config struct {
 	PoolErrorRetry PoolErrorRetryConfig `json:"poolErrorRetry,omitempty"`
 	// IdleCompact 是代理侧会话不活跃超时自动压缩配置（默认关闭，用户按需在号池上方开启）。
 	IdleCompact IdleCompactConfig `json:"idleCompact,omitempty"`
+	// HostingMCP* 是「悠闲托管 AI MCP 服务」开关与本地监听端口配置（默认开启、端口 18766）。
+	HostingMCPEnabled *bool `json:"hostingMcpEnabled,omitempty"`
+	HostingMCPPort    int   `json:"hostingMcpPort,omitempty"`
 }
 
 // DefaultOcrModel 默认为空，由管理控制台平台配置驱动。
@@ -468,6 +471,8 @@ type ManagerInterface interface {
 	// 聚合 Enabled/Models/IntervalMinutes/Prompt/TimeoutMs 五字段, 读写两侧共用归一化兜底。
 	GetBenchmarkConfig() BenchmarkConfig
 	SetBenchmarkConfig(cfg BenchmarkConfig) error
+	GetHostingMCPConfig() HostingMCPConfig
+	SetHostingMCPConfig(cfg HostingMCPConfig) error
 	SaveConfig() error
 	MigrateData(
 		targetPath string,

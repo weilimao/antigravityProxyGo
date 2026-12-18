@@ -5,6 +5,7 @@ import OTP from '../views/OTP.vue';
 import Packets from '../views/Packets.vue';
 import Settings from '../views/Settings.vue';
 import UsageDetails from '../views/UsageDetails.vue';
+import Hosting from '../views/Hosting.vue';
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -37,6 +38,11 @@ const router = createRouter({
       path: '/packets',
       name: 'packets',
       component: Packets
+    },
+    {
+      path: '/hosting',
+      name: 'hosting',
+      component: Hosting
     },
     {
       path: '/settings',

@@ -11,6 +11,7 @@ import (
 	"antigravity-proxy/internal/eventsgate"
 	"antigravity-proxy/internal/externalconfig"
 	"antigravity-proxy/internal/fileutil"
+	"antigravity-proxy/internal/hosting"
 	"antigravity-proxy/internal/patch"
 	"antigravity-proxy/internal/pricing"
 	"antigravity-proxy/internal/proxy"
@@ -480,6 +481,7 @@ func (a *App) startup(ctx context.Context) {
 		a.IsWindowVisibleAndActive,
 		eventsgate.WithMinInterval(1*time.Second),
 		eventsgate.WithAlwaysKeep("benchmark-updated"),
+		eventsgate.WithAlwaysKeep("hosting:updated"),
 	)
 
 	// 初始化外部 Agent 配置管理器:管理 OpenCode / Claude Code 等 CLI Agent 的配置文件。
@@ -504,6 +506,12 @@ func (a *App) startup(ctx context.Context) {
 		a.relayAPIMgr.SetBenchmarkScheduler(a.benchmarkScheduler)
 	}
 	a.benchmarkScheduler.Start()
+
+	// 初始化「悠闲托管」Antigravity 桌面端定时派发调度器（放在 eventsGate 构造之后以便派发更新事件）
+	a.hostingClient = hosting.NewHubClient()
+	a.hostingScheduler = hosting.NewScheduler(a.hostingClient, a.AddLog, a.emitEvent)
+	a.hostingScheduler.Start()
+	a.startOrReloadHostingMCP()
 
 	// 启动网络连通性监听:网络从断→通时触发连接池重置 + 远程中继自动重连,
 	// 从根本修复"网络断开后程序废了、再联网也无法使用中继服务"的问题。

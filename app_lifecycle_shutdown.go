@@ -138,6 +138,24 @@ func (a *App) shutdown() {
 			},
 		},
 		{
+			Name:    "hosting",
+			Timeout: 800 * time.Millisecond,
+			Run: func(ctx context.Context) error {
+				if a.hostingScheduler != nil {
+					a.hostingScheduler.Stop()
+				}
+				return nil
+			},
+		},
+		{
+			Name:    "hostingMCP",
+			Timeout: 800 * time.Millisecond,
+			Run: func(ctx context.Context) error {
+				a.stopHostingMCP()
+				return nil
+			},
+		},
+		{
 			Name:    "monitorCancel",
 			Timeout: 200 * time.Millisecond,
 			Run: func(ctx context.Context) error {

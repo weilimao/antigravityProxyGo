@@ -183,6 +183,43 @@ func runMigrations(db *sql.DB, dataDir string) error {
 			error TEXT NOT NULL DEFAULT '',
 			tested_at TEXT NOT NULL DEFAULT ''
 		);`,
+		// hosting_tasks: 悠闲托管定时任务表，按周期或每日定时向 Antigravity 桌面端工作区派发 /goal 任务。
+		`CREATE TABLE IF NOT EXISTS hosting_tasks (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			workspace_uri TEXT NOT NULL,
+			workspace_path TEXT NOT NULL,
+			prompt TEXT NOT NULL,
+			model_id TEXT NOT NULL DEFAULT '',
+			enable_goal INTEGER NOT NULL DEFAULT 1,
+			schedule_type TEXT NOT NULL DEFAULT 'interval',
+			interval_seconds INTEGER NOT NULL DEFAULT 3600,
+			daily_time TEXT NOT NULL DEFAULT '02:00',
+			next_run_time TEXT,
+			last_run_time TEXT,
+			last_cascade_id TEXT NOT NULL DEFAULT '',
+			last_status TEXT NOT NULL DEFAULT '',
+			pre_script_enabled INTEGER NOT NULL DEFAULT 0,
+			pre_script TEXT NOT NULL DEFAULT '',
+			pre_script_inject_result INTEGER NOT NULL DEFAULT 0,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);`,
+		// hosting_run_logs: 悠闲托管任务派发与执行结果日志表。
+		`CREATE TABLE IF NOT EXISTS hosting_run_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			task_id INTEGER NOT NULL,
+			task_name TEXT NOT NULL,
+			workspace_path TEXT NOT NULL,
+			cascade_id TEXT NOT NULL DEFAULT '',
+			trigger_source TEXT NOT NULL DEFAULT 'timer',
+			status TEXT NOT NULL,
+			message TEXT NOT NULL DEFAULT '',
+			started_at TEXT NOT NULL,
+			finished_at TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_hosting_run_logs_task ON hosting_run_logs(task_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_hosting_run_logs_started ON hosting_run_logs(started_at);`,
 	}
 
 	for _, schema := range schemas {
@@ -225,6 +262,10 @@ func runMigrations(db *sql.DB, dataDir string) error {
 	_, _ = db.Exec(`ALTER TABLE benchmark_results ADD COLUMN status_code INTEGER NOT NULL DEFAULT 0;`)
 	// auto_trigger_tasks: 存量数据库平滑升级, 补充 account_models 字段 (各账号独立模型映射)
 	_, _ = db.Exec(`ALTER TABLE auto_trigger_tasks ADD COLUMN account_models TEXT DEFAULT '{}';`)
+	// hosting_tasks: 存量数据库平滑升级, 补充 JS 前置检查脚本字段
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN pre_script_enabled INTEGER NOT NULL DEFAULT 0;`)
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN pre_script TEXT NOT NULL DEFAULT '';`)
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN pre_script_inject_result INTEGER NOT NULL DEFAULT 0;`)
 
 	// --- Versioned Migrations ---
 	migrationVersion := getMigrationVersion(db)

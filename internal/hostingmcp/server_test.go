@@ -1,0 +1,368 @@
+package hostingmcp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"antigravity-proxy/internal/db"
+	"antigravity-proxy/internal/hosting"
+)
+
+type stubHostingService struct {
+	workspaces   []hosting.WorkspaceProject
+	models       []hosting.ModelOption
+	runner       hosting.PreScriptRunner
+	notifyCount  atomic.Int32
+	triggeredID  atomic.Int64
+	logsRecorded []string
+}
+
+func newStubHostingService() *stubHostingService {
+	return &stubHostingService{
+		workspaces: []hosting.WorkspaceProject{
+			{URI: "file:///e:/GPT/demo", Path: `e:\GPT\demo`, Name: "demo", Source: "open", IsOpen: true},
+		},
+		models: []hosting.ModelOption{
+			{Label: "Gemini 3 Pro", ModelID: "MODEL_GEMINI_3_PRO"},
+		},
+		runner: hosting.NewGojaPreScriptRunner(nil, 5*time.Second),
+	}
+}
+
+func (s *stubHostingService) ListWorkspaces(ctx context.Context) ([]hosting.WorkspaceProject, error) {
+	return s.workspaces, nil
+}
+
+func (s *stubHostingService) ListModels(ctx context.Context) ([]hosting.ModelOption, error) {
+	return s.models, nil
+}
+
+func (s *stubHostingService) ListTasks() ([]db.HostingTask, error) {
+	return db.ListHostingTasks()
+}
+
+func (s *stubHostingService) GetTask(id int64) (*db.HostingTask, error) {
+	return db.GetHostingTask(id)
+}
+
+func (s *stubHostingService) SaveTask(task *db.HostingTask) error {
+	return db.SaveHostingTask(task)
+}
+
+func (s *stubHostingService) ListLogs(limit, offset int) ([]db.HostingRunLog, int, error) {
+	return db.ListHostingRunLogs(limit, offset)
+}
+
+func (s *stubHostingService) TestPreScript(ctx context.Context, script string, input hosting.PreScriptContext) hosting.PreScriptResult {
+	return s.runner.Run(ctx, script, input)
+}
+
+func (s *stubHostingService) RunTaskNow(id int64) error {
+	s.triggeredID.Store(id)
+	return nil
+}
+
+func (s *stubHostingService) ToggleTask(id int64, enabled bool) error {
+	return db.ToggleHostingTask(id, enabled, nil)
+}
+
+func (s *stubHostingService) NotifyUpdated() {
+	s.notifyCount.Add(1)
+}
+
+func (s *stubHostingService) Logf(format string, args ...any) {
+	s.logsRecorded = append(s.logsRecorded, format)
+}
+
+func TestMCPProtocol_InitializeToolsAndResources(t *testing.T) {
+	svc := newStubHostingService()
+	d := NewDispatcher(svc, "1.9.0")
+
+	// 1. initialize
+	initRaw, isNotify, err := d.HandleRaw(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`))
+	if err != nil || isNotify {
+		t.Fatalf("initialize failed: notify=%v err=%v", isNotify, err)
+	}
+	var initResp struct {
+		Result struct {
+			ProtocolVersion string         `json:"protocolVersion"`
+			ServerInfo      map[string]any `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(initRaw, &initResp); err != nil {
+		t.Fatalf("decode init response: %v", err)
+	}
+	if initResp.Result.ProtocolVersion != "2025-03-26" {
+		t.Fatalf("expected protocolVersion 2025-03-26, got %s", initResp.Result.ProtocolVersion)
+	}
+
+	// 2. notifications/initialized -> notification (no response)
+	notifRaw, isNotify, err := d.HandleRaw(context.Background(), []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	if err != nil || !isNotify || len(notifRaw) != 0 {
+		t.Fatalf("expected notification without response, got notify=%v len=%d err=%v", isNotify, len(notifRaw), err)
+	}
+
+	// 3. resources/read hosting://guide/prescript
+	resRaw, _, err := d.HandleRaw(context.Background(), []byte(`{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"hosting://guide/prescript"}}`))
+	if err != nil {
+		t.Fatalf("resources/read failed: %v", err)
+	}
+	if !strings.Contains(string(resRaw), "http.get") || !strings.Contains(string(resRaw), "ctx.workspacePath") {
+		t.Fatalf("expected sandbox API guide in resource output, got %s", string(resRaw))
+	}
+
+	// 4. prompts/get write-hosting-prescript
+	promptRaw, _, err := d.HandleRaw(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"write-hosting-prescript","arguments":{"requirement":"有新Bug单才派发","taskId":"1"}}}`))
+	if err != nil {
+		t.Fatalf("prompts/get failed: %v", err)
+	}
+	if !strings.Contains(string(promptRaw), "hosting_test_prescript") {
+		t.Fatalf("expected prompt guidance mentioning hosting_test_prescript, got %s", string(promptRaw))
+	}
+}
+
+func TestMCPTools_WriteTestAndSavePreScriptE2E(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := db.InitDB(tmpDir); err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer db.CloseDB()
+
+	svc := newStubHostingService()
+	d := NewDispatcher(svc, "1.9.0")
+
+	// 1. 先创建一条初始未配置前置脚本的托管任务
+	task := &db.HostingTask{
+		Name:            "Bug Sweep",
+		WorkspaceURI:    "file:///e:/GPT/demo",
+		WorkspacePath:   `e:\GPT\demo`,
+		Prompt:          "Fix bugs",
+		ScheduleType:    "interval",
+		IntervalSeconds: 1800,
+		Enabled:         true,
+	}
+	if err := db.SaveHostingTask(task); err != nil {
+		t.Fatalf("SaveHostingTask failed: %v", err)
+	}
+	defer func() {
+		_ = db.DeleteHostingTask(task.ID)
+		_ = db.ClearHostingRunLogs()
+	}()
+
+	// 2. 模拟 AI 调用 hosting_test_prescript 试运行脚本
+	testCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      10,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "hosting_test_prescript",
+			"arguments": map[string]any{
+				"taskId": task.ID,
+				"script": "console.log('checking', ctx.workspacePath); return { proceed: true, reason: 'ready' };",
+			},
+		},
+	})
+	testRespBytes, _, err := d.HandleRaw(context.Background(), testCall)
+	if err != nil {
+		t.Fatalf("hosting_test_prescript failed: %v", err)
+	}
+	var testResp struct {
+		Result struct {
+			IsError           bool           `json:"isError"`
+			StructuredContent map[string]any `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(testRespBytes, &testResp); err != nil {
+		t.Fatalf("decode test response failed: %v", err)
+	}
+	resObj, _ := testResp.Result.StructuredContent["result"].(map[string]any)
+	if resObj["proceed"] != true {
+		t.Fatalf("expected proceed=true from test tool, got %+v", resObj)
+	}
+
+	// 3. 模拟 AI 误写带语法错误的脚本调用 hosting_set_prescript，应被沙箱拦截不落库
+	badSetCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      11,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "hosting_set_prescript",
+			"arguments": map[string]any{
+				"taskId":    task.ID,
+				"preScript": "const x = ; return true;",
+			},
+		},
+	})
+	badSetBytes, _, _ := d.HandleRaw(context.Background(), badSetCall)
+	var badSetResp struct {
+		Result struct {
+			IsError           bool           `json:"isError"`
+			StructuredContent map[string]any `json:"structuredContent"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(badSetBytes, &badSetResp)
+	if !badSetResp.Result.IsError || badSetResp.Result.StructuredContent["saved"] != false {
+		t.Fatalf("expected broken script to be rejected before saving, got %s", string(badSetBytes))
+	}
+
+	// 4. 模拟 AI 修复脚本并再次调用 hosting_set_prescript，成功启用并落库
+	validScript := "console.log('task:', ctx.taskName); return { proceed: false, reason: 'no bugs' };"
+	goodSetCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      12,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "hosting_set_prescript",
+			"arguments": map[string]any{
+				"taskId":                task.ID,
+				"preScript":             validScript,
+				"preScriptEnabled":      true,
+				"preScriptInjectResult": true,
+			},
+		},
+	})
+	goodSetBytes, _, _ := d.HandleRaw(context.Background(), goodSetCall)
+	var goodSetResp struct {
+		Result struct {
+			IsError           bool           `json:"isError"`
+			StructuredContent map[string]any `json:"structuredContent"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(goodSetBytes, &goodSetResp)
+	if goodSetResp.Result.IsError || goodSetResp.Result.StructuredContent["saved"] != true {
+		t.Fatalf("expected valid script save to succeed, got %s", string(goodSetBytes))
+	}
+	if svc.notifyCount.Load() != 1 {
+		t.Fatalf("expected NotifyUpdated to be called once, got %d", svc.notifyCount.Load())
+	}
+
+	savedTask, err := db.GetHostingTask(task.ID)
+	if err != nil || savedTask == nil {
+		t.Fatalf("GetHostingTask failed: %v", err)
+	}
+	if !savedTask.PreScriptEnabled || !savedTask.PreScriptInjectResult || savedTask.PreScript != validScript {
+		t.Fatalf("expected persisted preScript with injectResult=true, got enabled=%v inject=%v script=%q", savedTask.PreScriptEnabled, savedTask.PreScriptInjectResult, savedTask.PreScript)
+	}
+}
+
+func TestMCPHTTPServer_StreamableAndSSEAndOriginGuard(t *testing.T) {
+	svc := newStubHostingService()
+	mcpSrv := NewServer(svc, 0, "1.9.0")
+	ts := httptest.NewServer(mcpSrv.Handler())
+	defer ts.Close()
+
+	// 1. /health 检查
+	hResp, err := http.Get(ts.URL + "/health")
+	if err != nil || hResp.StatusCode != http.StatusOK {
+		t.Fatalf("health check failed: resp=%v err=%v", hResp, err)
+	}
+	_ = hResp.Body.Close()
+
+	// 2. 非法跨站 Origin 应被 403 拦截
+	evilReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	evilReq.Header.Set("Origin", "https://evil.example.com")
+	evilResp, err := http.DefaultClient.Do(evilReq)
+	if err != nil {
+		t.Fatalf("evil origin request failed: %v", err)
+	}
+	_ = evilResp.Body.Close()
+	if evilResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-localhost origin, got %d", evilResp.StatusCode)
+	}
+
+	// 3. Streamable HTTP POST /mcp
+	mcpReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	mcpReq.Header.Set("Content-Type", "application/json")
+	mcpResp, err := http.DefaultClient.Do(mcpReq)
+	if err != nil {
+		t.Fatalf("POST /mcp failed: %v", err)
+	}
+	defer mcpResp.Body.Close()
+	if mcpResp.StatusCode != http.StatusOK || mcpResp.Header.Get("Mcp-Session-Id") == "" {
+		t.Fatalf("unexpected /mcp status=%d sid=%q", mcpResp.StatusCode, mcpResp.Header.Get("Mcp-Session-Id"))
+	}
+
+	// 4. Legacy SSE /sse + /message 握手与消息响应
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer sseCancel()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/sse", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("GET /sse failed: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	reader := bufio.NewReader(sseResp.Body)
+	var endpointPath string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read /sse endpoint failed: %v", err)
+		}
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "data:") {
+			endpointPath = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			break
+		}
+	}
+	if !strings.HasPrefix(endpointPath, "/message?sessionId=") {
+		t.Fatalf("unexpected SSE endpoint path: %q", endpointPath)
+	}
+
+	postResp, err := http.Post(ts.URL+endpointPath, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":99,"method":"ping"}`))
+	if err != nil {
+		t.Fatalf("POST /message failed: %v", err)
+	}
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 from /message, got %d", postResp.StatusCode)
+	}
+
+	var gotSSEData string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read /sse response message failed: %v", err)
+		}
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "data:") {
+			gotSSEData = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			break
+		}
+	}
+	if !strings.Contains(gotSSEData, `"id":99`) {
+		t.Fatalf("expected SSE message id 99, got %q", gotSSEData)
+	}
+}
+
+func TestMCPStdioBridge(t *testing.T) {
+	svc := newStubHostingService()
+	mcpSrv := NewServer(svc, 0, "1.9.0")
+	ts := httptest.NewServer(mcpSrv.Handler())
+	defer ts.Close()
+
+	in := bytes.NewBufferString(
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}` + "\n" +
+			`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
+			`{"jsonrpc":"2.0","id":2,"method":"tools/list"}` + "\n",
+	)
+	var out bytes.Buffer
+	if err := RunStdioBridge(ts.URL+"/mcp", in, &out); err != nil {
+		t.Fatalf("RunStdioBridge failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 response lines (init + tools/list), got %d: %s", len(lines), out.String())
+	}
+	if !strings.Contains(lines[1], "hosting_set_prescript") {
+		t.Fatalf("expected hosting_set_prescript in tools/list output, got %s", lines[1])
+	}
+}

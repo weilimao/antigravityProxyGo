@@ -44,6 +44,10 @@
                     <span class="nav-link-en hidden lg:block text-[9px] font-bold tracking-wider">PACKETS</span>
                     <span class="nav-link-zh text-[13px] font-medium" data-i18n="navPackets">抓包分析</span>
                 </router-link>
+                <router-link to="/hosting" active-class="text-primary dark:text-primary-fixed-dim border-primary" class="text-outline hover:text-primary transition-colors pb-0.5 flex flex-col items-center whitespace-nowrap border-b-2 border-transparent">
+                    <span class="nav-link-en hidden lg:block text-[9px] font-bold tracking-wider">IDLE HOSTING</span>
+                    <span class="nav-link-zh text-[13px] font-medium" data-i18n="navHosting">悠闲托管</span>
+                </router-link>
                 <router-link to="/settings" active-class="text-primary dark:text-primary-fixed-dim border-primary" class="text-outline hover:text-primary transition-colors pb-0.5 flex flex-col items-center whitespace-nowrap border-b-2 border-transparent">
                     <span class="nav-link-en hidden lg:block text-[9px] font-bold tracking-wider">SETTINGS</span>
                     <span class="nav-link-zh text-[13px] font-medium" data-i18n="navSettings">设置</span>
@@ -77,6 +81,10 @@
                     <router-link id="navPacketsLinkDropdown" to="/packets" @click="isDropdownOpen = false" active-class="text-primary dark:text-primary-fixed-dim bg-primary/5 font-semibold" class="flex items-center px-4 py-2.5 text-[13px] text-outline hover:text-primary hover:bg-primary/5 transition-colors">
                         <span class="material-symbols-outlined text-[18px] mr-2">analytics</span>
                         <span class="nav-link-zh" data-i18n="navPackets">抓包分析</span>
+                    </router-link>
+                    <router-link to="/hosting" @click="isDropdownOpen = false" active-class="text-primary dark:text-primary-fixed-dim bg-primary/5 font-semibold" class="flex items-center px-4 py-2.5 text-[13px] text-outline hover:text-primary hover:bg-primary/5 transition-colors">
+                        <span class="material-symbols-outlined text-[18px] mr-2">coffee</span>
+                        <span class="nav-link-zh" data-i18n="navHosting">悠闲托管</span>
                     </router-link>
                     <router-link to="/settings" @click="isDropdownOpen = false" active-class="text-primary dark:text-primary-fixed-dim bg-primary/5 font-semibold" class="flex items-center px-4 py-2.5 text-[13px] text-outline hover:text-primary hover:bg-primary/5 transition-colors">
                         <span class="material-symbols-outlined text-[18px] mr-2">settings</span>
@@ -142,6 +150,7 @@
       <UsageDetails v-if="visited.usage" v-show="$route.path === '/usage'" />
       <OTP v-if="visited.otp" v-show="$route.path === '/otp'" />
       <Packets v-if="visited.packets" v-show="$route.path === '/packets'" />
+      <Hosting v-if="visited.hosting" v-show="$route.path === '/hosting'" />
       <Settings v-if="visited.settings" v-show="$route.path === '/settings'" />
     </main>
 
@@ -197,6 +206,7 @@ import Accounts from './views/Accounts.vue';
 import UsageDetails from './views/UsageDetails.vue';
 import OTP from './views/OTP.vue';
 import Packets from './views/Packets.vue';
+import Hosting from './views/Hosting.vue';
 import Settings from './views/Settings.vue';
 import DetailsModal from './components/modals/DetailsModal.vue';
 import PricingModal from './components/modals/PricingModal.vue';
@@ -252,6 +262,7 @@ const visited = ref<Record<string, boolean>>({
   usage: false,
   otp: false,
   packets: false,
+  hosting: false,
   settings: false,
 });
 const currentLang = ref('zh');
@@ -284,6 +295,7 @@ const i18nLabels: Record<string, Record<string, string>> = {
     navUsage: "使用详情",
     navOtp: "2FA验证码",
     navPackets: "抓包分析",
+    navHosting: "悠闲托管",
     navSettings: "设置",
     menu: "菜单"
   },
@@ -293,6 +305,7 @@ const i18nLabels: Record<string, Record<string, string>> = {
     navUsage: "Usage Details",
     navOtp: "2FA Auth",
     navPackets: "Packets",
+    navHosting: "Idle Hosting",
     navSettings: "Settings",
     menu: "Menu"
   }
@@ -308,6 +321,7 @@ const currentActiveLabel = computed(() => {
   if (path === '/usage') return dict.navUsage;
   if (path === '/otp') return dict.navOtp;
   if (path === '/packets') return dict.navPackets;
+  if (path === '/hosting') return dict.navHosting;
   if (path === '/settings') return dict.navSettings;
   return dict.menu;
 });

@@ -21,6 +21,7 @@ import { usageZh, usageEn } from './usage';
 import { helpZh, helpEn } from './help';
 import { requestlogZh, requestlogEn } from './requestlog';
 import { aggregateZh, aggregateEn } from './aggregate';
+import { hostingZh, hostingEn } from './hosting';
 
 export interface I18nDictionary {
     [key: string]: string;
@@ -70,6 +71,7 @@ export const translations: Translations = {
     ...helpZh,
     ...requestlogZh,
     ...aggregateZh,
+    ...hostingZh,
     },
     en: {
     ...commonEn,
@@ -88,6 +90,7 @@ export const translations: Translations = {
     ...helpEn,
     ...requestlogEn,
     ...aggregateEn,
+    ...hostingEn,
     },
 };
 
@@ -125,6 +128,8 @@ assertNoKeyOverlap(
         { name: 'requestlog', dict: requestlogEn },
         { name: 'aggregate', dict: aggregateZh },
         { name: 'aggregate', dict: aggregateEn },
+        { name: 'hosting', dict: hostingZh },
+        { name: 'hosting', dict: hostingEn },
     ],
     'translations'
 );

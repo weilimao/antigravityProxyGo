@@ -100,7 +100,7 @@
           class="w-full bg-transparent text-slate-100 font-mono text-[11.5px] leading-6 resize-y focus:outline-none border-none p-0 whitespace-pre overflow-x-auto"
           :class="isExpanded ? 'min-h-[500px] h-auto' : 'min-h-[300px] h-full'"
           spellcheck="false"
-          placeholder="在此编辑 Worker 脚本..."
+          :placeholder="placeholder"
         ></textarea>
       </div>
     </div>
@@ -125,7 +125,7 @@
       </div>
       <div class="flex items-center gap-4">
         <span>UTF-8</span>
-        <span>JavaScript (ES Modules)</span>
+        <span>{{ engineLabel }}</span>
       </div>
     </div>
   </div>
@@ -140,6 +140,8 @@ const props = withDefaults(
     defaultCode?: string;
     fileName?: string;
     language?: string;
+    engineLabel?: string;
+    placeholder?: string;
     initialExpanded?: boolean;
   }>(),
   {
@@ -147,6 +149,8 @@ const props = withDefaults(
     defaultCode: '',
     fileName: 'cloudflare-worker.js',
     language: 'JavaScript',
+    engineLabel: 'JavaScript (ES Modules)',
+    placeholder: '在此编辑 Worker 脚本...',
     initialExpanded: false,
   }
 );
@@ -224,6 +228,31 @@ const escapeHtml = (text: string): string => {
     .replace(/'/g, '&#039;');
 };
 
+function findLineCommentStart(line: string): number {
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') {
+      return i;
+    }
+  }
+  return -1;
+}
+
 // 高性能 JavaScript 纯分词语法着色器
 const highlightedHtml = computed(() => {
   const code = currentCode.value || '';
@@ -231,19 +260,12 @@ const highlightedHtml = computed(() => {
 
   return lines
     .map((line) => {
-      // 1. 单行注释处理
-      const commentIdx = line.indexOf('//');
+      const commentIdx = findLineCommentStart(line);
       if (commentIdx !== -1) {
-        // 检查注释是否在字符串内部 (简单启发式匹配)
         const before = line.slice(0, commentIdx);
-        const singleQuotes = (before.match(/'/g) || []).length;
-        const doubleQuotes = (before.match(/"/g) || []).length;
-        const backticks = (before.match(/`/g) || []).length;
-        if (singleQuotes % 2 === 0 && doubleQuotes % 2 === 0 && backticks % 2 === 0) {
-          const codePart = highlightCodeTokens(before);
-          const commentPart = `<span class="text-slate-500 italic">${escapeHtml(line.slice(commentIdx))}</span>`;
-          return codePart + commentPart;
-        }
+        const codePart = highlightCodeTokens(before);
+        const commentPart = `<span class="text-slate-500 italic">${escapeHtml(line.slice(commentIdx))}</span>`;
+        return codePart + commentPart;
       }
       return highlightCodeTokens(line);
     })
@@ -256,7 +278,7 @@ function highlightCodeTokens(lineStr: string): string {
 
   // 正则匹配 JS Token：字符串、数字、关键字、内置类、方法调用、属性名
   const tokenRegex =
-    /(`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(\b\d+(?:\.\d+)?\b)|(\b(?:export|default|async|await|function|const|let|var|if|else|return|for|while|try|catch|new|break|continue|switch|case|typeof|instanceof|void|delete|null|undefined|true|false)\b)|(\b(?:Response|Request|URL|Headers|JSON|Promise|ArrayBuffer|Uint8Array|Math|Date|fetch|setTimeout|clearTimeout|console)\b)|(\b[a-zA-Z_$][a-zA-Z0-9_$]*(?=\s*\())|(\b[a-zA-Z_$][a-zA-Z0-9_$]*(?=\s*:))|([{}()[\],;.:=+\-*/%&|^!<>?~]+)|([a-zA-Z_$][a-zA-Z0-9_$]*)/g;
+    /(`(?:\\.|[^`])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(\b\d+(?:\.\d+)?\b)|(\b(?:export|default|async|await|function|const|let|var|if|else|return|for|while|do|in|of|try|catch|finally|throw|new|break|continue|switch|case|typeof|instanceof|void|delete|null|undefined|true|false)\b)|(\b(?:Response|Request|URL|Headers|JSON|Promise|ArrayBuffer|Uint8Array|Math|Date|Error|Array|Object|String|Number|Boolean|RegExp|Map|Set|fetch|setTimeout|clearTimeout|console|ctx|http|fs|exec|sleep)\b)|(\b[a-zA-Z_$][a-zA-Z0-9_$]*(?=\s*\())|(\b[a-zA-Z_$][a-zA-Z0-9_$]*(?=\s*:))|([{}()[\],;.:=+\-*/%&|^!<>?~]+)|([a-zA-Z_$][a-zA-Z0-9_$]*)/g;
 
   return lineStr.replace(
     tokenRegex,

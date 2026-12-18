@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"embed"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 
+	"antigravity-proxy/internal/hostingmcp"
 	"antigravity-proxy/internal/settings"
 	"antigravity-proxy/internal/singleinstance"
 )
@@ -74,6 +76,15 @@ func isSilentStartRequested() bool {
 }
 
 func main() {
+	if isMCPStdioMode() {
+		mcpURL := resolveLocalMCPURLFromSettings()
+		if err := hostingmcp.RunStdioBridge(mcpURL, os.Stdin, os.Stdout); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "hosting mcp stdio bridge error: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	// 内存与性能平衡配置：收敛 Go 堆内存软上限为 128MB，GOGC 调整为 50，降低常驻堆与页滞留
 	debug.SetMemoryLimit(128 * 1024 * 1024)
 	debug.SetGCPercent(50)
@@ -138,4 +149,36 @@ func main() {
 	//   wails.Run 返回前的最后一步仍会走到这里,os.Exit 强制终结进程,
 	//   彻底杜绝"退出窗口后进程在任务管理器中残留不消失"。
 	os.Exit(0)
+}
+
+func isMCPStdioMode() bool {
+	for _, arg := range os.Args[1:] {
+		if arg == "--mcp" || arg == "-mcp" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveLocalMCPURLFromSettings() string {
+	for _, arg := range os.Args[1:] {
+		if strings.HasPrefix(arg, "--mcp-url=") {
+			if custom := strings.TrimSpace(strings.TrimPrefix(arg, "--mcp-url=")); custom != "" {
+				return custom
+			}
+		}
+	}
+	port := settings.DefaultHostingMCPPort
+	if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+		var defaultUserData string
+		if runtime.GOOS == "windows" {
+			defaultUserData = filepath.Join(homeDir, "AppData", "Roaming", "antigravity-proxy-desktop")
+		} else {
+			defaultUserData = filepath.Join(homeDir, "Library", "Application Support", "antigravity-proxy-desktop")
+		}
+		mgr := settings.NewManager()
+		mgr.Init(defaultUserData)
+		port = mgr.GetHostingMCPConfig().Port
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
 }

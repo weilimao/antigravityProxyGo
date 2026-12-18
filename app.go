@@ -18,6 +18,8 @@ import (
 	"antigravity-proxy/internal/dialogs"
 	"antigravity-proxy/internal/eventsgate"
 	"antigravity-proxy/internal/externalconfig"
+	"antigravity-proxy/internal/hosting"
+	"antigravity-proxy/internal/hostingmcp"
 	"antigravity-proxy/internal/pricing"
 	"antigravity-proxy/internal/proxy"
 	"antigravity-proxy/internal/quota"
@@ -75,7 +77,11 @@ type App struct {
 	// benchmarkScheduler 定时向配置的模型列表发最小流式请求测首帧/总耗时,
 	// 经中继回环复用全部路由链路, 结果落 benchmark_results 并推 benchmark-updated 事件。
 	benchmarkScheduler *benchmark.Scheduler
-	pendingLogs          []string
+	hostingClient      *hosting.HubClient
+	hostingScheduler   *hosting.Scheduler
+	hostingMCP         *hostingmcp.Server
+	hostingMCPMu       sync.Mutex
+	pendingLogs        []string
 	pendingLogsMu        sync.Mutex
 
 	// netWatch 周期性监听本机网络连通性,网络从断→通时触发
