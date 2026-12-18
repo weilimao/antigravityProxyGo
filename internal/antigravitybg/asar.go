@@ -172,22 +172,8 @@ func (h *AsarHandler) RemovePatchFromContent(content string) string {
 	return content
 }
 
-// PatchCustomScheme 在解包目录中的 dist/customScheme.js 中注册原生 ag-media 特权流式协议。
-func (h *AsarHandler) PatchCustomScheme(extractedDir string) error {
-	csPath := filepath.Join(extractedDir, "dist", "customScheme.js")
-	contentBytes, err := os.ReadFile(csPath)
-	if err != nil {
-		return nil // 若文件不存在则静默跳过
-	}
-
-	content := string(contentBytes)
-	if strings.Contains(content, "scheme: 'ag-media'") || strings.Contains(content, `scheme: "ag-media"`) {
-		return nil // 已包含特权协议注册
-	}
-
-	// 1. 注入特权协议：直接在 registerSchemesAsPrivileged([ 数组首项安全插入
-	targetPrivileged := "electron_1.protocol.registerSchemesAsPrivileged(["
-	replacementPrivileged := `electron_1.protocol.registerSchemesAsPrivileged([
+const (
+	agMediaPrivilegedSnippet = `
         {
             scheme: 'ag-media',
             privileges: {
@@ -199,13 +185,7 @@ func (h *AsarHandler) PatchCustomScheme(extractedDir string) error {
                 bypassCSP: true,
             },
         },`
-	if strings.Contains(content, targetPrivileged) {
-		content = strings.Replace(content, targetPrivileged, replacementPrivileged, 1)
-	}
-
-	// 2. 注入协议处理器：直接在 registerCustomSchemeHandlers() 开头安全插入
-	targetHandler := "function registerCustomSchemeHandlers() {"
-	replacementHandler := `function registerCustomSchemeHandlers() {
+	agMediaHandlerSnippet = `
     try {
         electron_1.protocol.handle('ag-media', (request) => {
             const urlModule = require('url');
@@ -228,12 +208,64 @@ func (h *AsarHandler) PatchCustomScheme(extractedDir string) error {
     } catch (e) {
         console.error('Failed to register ag-media handler:', e);
     }`
+)
+
+// PatchCustomScheme 在解包目录中的 dist/customScheme.js 中注册原生 ag-media 特权流式协议。
+func (h *AsarHandler) PatchCustomScheme(extractedDir string) error {
+	csPath := filepath.Join(extractedDir, "dist", "customScheme.js")
+	contentBytes, err := os.ReadFile(csPath)
+	if err != nil {
+		return nil // 若文件不存在则静默跳过
+	}
+
+	content := string(contentBytes)
+	if strings.Contains(content, "scheme: 'ag-media'") || strings.Contains(content, `scheme: "ag-media"`) {
+		return nil // 已包含特权协议注册
+	}
+
+	// 1. 注入特权协议：直接在 registerSchemesAsPrivileged([ 数组首项安全插入
+	targetPrivileged := "electron_1.protocol.registerSchemesAsPrivileged(["
+	if strings.Contains(content, targetPrivileged) {
+		content = strings.Replace(content, targetPrivileged, targetPrivileged+agMediaPrivilegedSnippet, 1)
+	}
+
+	// 2. 注入协议处理器：直接在 registerCustomSchemeHandlers() 开头安全插入
+	targetHandler := "function registerCustomSchemeHandlers() {"
 	if strings.Contains(content, targetHandler) {
-		content = strings.Replace(content, targetHandler, replacementHandler, 1)
+		content = strings.Replace(content, targetHandler, targetHandler+agMediaHandlerSnippet, 1)
 	}
 
 	if err := os.WriteFile(csPath, []byte(content), 0644); err != nil {
 		return fmt.Errorf("写入 customScheme.js 失败: %w", err)
+	}
+	return nil
+}
+
+// RemoveCustomSchemePatch 精准剥离 dist/customScheme.js 中注入的 ag-media 特权协议与处理器，
+// 保留该文件及同包内其他用户自定义代码或第三方插件修改。
+func (h *AsarHandler) RemoveCustomSchemePatch(extractedDir string) error {
+	csPath := filepath.Join(extractedDir, "dist", "customScheme.js")
+	contentBytes, err := os.ReadFile(csPath)
+	if err != nil {
+		return nil
+	}
+
+	content := string(contentBytes)
+	if !strings.Contains(content, "ag-media") {
+		return nil
+	}
+
+	updated := content
+	for _, snippet := range []string{agMediaPrivilegedSnippet, agMediaHandlerSnippet} {
+		updated = strings.ReplaceAll(updated, strings.ReplaceAll(snippet, "\n", "\r\n"), "")
+		updated = strings.ReplaceAll(updated, snippet, "")
+	}
+
+	if updated == content {
+		return nil
+	}
+	if err := os.WriteFile(csPath, []byte(updated), 0644); err != nil {
+		return fmt.Errorf("清理 customScheme.js 失败: %w", err)
 	}
 	return nil
 }

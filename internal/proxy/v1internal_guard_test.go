@@ -41,6 +41,9 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 		"/v1internal:reportCapsuleEvent",
 		"/v1internal:reportCapsuleHeartbeat",
 		"/v1internal:registerInteraction",
+		"/v1internal:reportConversationFocus",
+		"/v1internal:reportEnvironmentSidecars",
+		"/v1internal:reportAgentRemoteSessionPresence",
 	}
 
 	for _, ep := range telemetryPaths {
@@ -54,7 +57,7 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 		req := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+ep, bytes.NewBufferString(`{"event":{}}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer ya29.client-logged-in")
-		req.Header.Set("User-Agent", "antigravity/hub/2.41.1 (aidev_client; os_type=windows; arch=amd64; cl=1044616450)")
+		req.Header.Set("User-Agent", "antigravity/hub/2.42.0 (aidev_client; os_type=windows; arch=amd64; cl=1047352452)")
 		rec := httptest.NewRecorder()
 
 		h.ServeHTTP(rec, req)
@@ -63,10 +66,12 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 		}
 	}
 
-	// 免登录占位态下 v1internal 用户设置写入应被本地静默拦截，防止占位 Token 泄漏
+	// 免登录占位态下 v1internal 用户设置写入及 BattleMode 外围触发应被本地静默拦截，防止占位 Token 泄漏
 	for _, guestWritePath := range []string{
 		"/v1internal:setUserAccountSettings",
 		"/v1internal:setUserSettings",
+		"/v1internal:battleModeAutoTrigger",
+		"/v1internal:battleModeOverrides",
 	} {
 		reqGuest := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+guestWritePath, bytes.NewBufferString(`{}`))
 		reqGuest.Header.Set("Content-Type", "application/json")
@@ -100,12 +105,23 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 	for _, modelEp := range []string{
 		"/v1internal:generateText",
 		"/v1internal:tabChat",
+		"/v1internal:predict",
 	} {
 		if !isRealModelRequest(modelEp) {
 			t.Fatalf("expected isRealModelRequest(%q) = true", modelEp)
 		}
 		if !shouldRouteV1InternalThroughPool(modelEp, "daily-cloudcode-pa.googleapis.com", true) {
 			t.Fatalf("expected shouldRouteV1InternalThroughPool(%q) = true", modelEp)
+		}
+	}
+
+	// PredictionService gRPC 非模型查询路径不应被 isRealModelRequest 误判为推理请求
+	for _, nonModelPredictSvc := range []string{
+		"/google.internal.cloud.code.v1internal.PredictionService/RetrieveUserQuotaSummary",
+		"/google.internal.cloud.code.v1internal.PredictionService/FetchAvailableModels",
+	} {
+		if isRealModelRequest(nonModelPredictSvc) {
+			t.Fatalf("expected isRealModelRequest(%q) = false", nonModelPredictSvc)
 		}
 	}
 }
@@ -136,7 +152,7 @@ func TestV1InternalGuard_RoutesGenerateTextAndTabChatThroughPool(t *testing.T) {
 		req := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+ep, bytes.NewBufferString(`{"model":"gemini-3.5-flash","request":{"contents":[]}}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer mock-guest-token")
-		req.Header.Set("User-Agent", "antigravity/hub/2.41.1 (aidev_client; os_type=windows; arch=amd64; cl=1044616450)")
+		req.Header.Set("User-Agent", "antigravity/hub/2.42.0 (aidev_client; os_type=windows; arch=amd64; cl=1047352452)")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {

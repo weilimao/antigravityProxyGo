@@ -65,7 +65,7 @@ func TestAICodeGuard_GuestBlocksTelemetryAndUserSettings(t *testing.T) {
 		t.Fatalf("expected silent gRPC Grpc-Status=0 for UploadPerformanceProfile, got %d status=%q", recPerfGRPC.Code, recPerfGRPC.Header().Get("Grpc-Status"))
 	}
 
-	// 1d. v2.41.1 新增 gRPC 遥测与用户账户设置影子静默 0
+	// 1d. v2.41.1 & v2.42.0 新增 gRPC 遥测与用户账户设置影子静默 0
 	for _, grpcPath := range []string{
 		"/google.gca.aicode.v1main.ManagementService/SetUserAccountSettings",
 		"/google.gca.aicode.v1main.ManagementService/SetUserSettings",
@@ -74,6 +74,10 @@ func TestAICodeGuard_GuestBlocksTelemetryAndUserSettings(t *testing.T) {
 		"/google.gca.aicode.v1main.TelemetryService/ReportCapsuleEvent",
 		"/google.gca.aicode.v1main.TelemetryService/ReportCapsuleHeartbeat",
 		"/google.gca.aicode.v1main.TelemetryService/RegisterInteraction",
+		"/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/ReportConversationFocus",
+		"/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/ReportEnvironmentSidecars",
+		"/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/ReportAgentRemoteSessionPresence",
+		"/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SetCliSettings",
 	} {
 		reqV241 := httptest.NewRequest("POST", "https://aicode.googleapis.com"+grpcPath, bytes.NewReader([]byte{0, 0, 0, 0, 0}))
 		reqV241.Header.Set("Content-Type", "application/grpc")
@@ -141,6 +145,16 @@ func TestAICodeGuard_GuestBlocksTelemetryAndUserSettings(t *testing.T) {
 	h.ServeHTTP(recQuotaGRPC, reqQuotaGRPC)
 	if recQuotaGRPC.Code != 200 || recQuotaGRPC.Header().Get("Grpc-Status") != "16" {
 		t.Fatalf("expected Grpc-Status=16 for guest PredictionService/FetchQuotaStatus, got %d status=%q", recQuotaGRPC.Code, recQuotaGRPC.Header().Get("Grpc-Status"))
+	}
+
+	// 4b. v2.42.0 免登占位 Token remote:getUserQuotaSummary (HTTP JSON)
+	reqSummary := httptest.NewRequest("POST", "https://aicode.googleapis.com/v1main/remote:getUserQuotaSummary", bytes.NewBufferString(`{}`))
+	reqSummary.Header.Set("Content-Type", "application/json")
+	reqSummary.Header.Set("Authorization", "Bearer mock-guest-token")
+	recSummary := httptest.NewRecorder()
+	h.ServeHTTP(recSummary, reqSummary)
+	if recSummary.Code != 200 || !strings.Contains(recSummary.Body.String(), `"summary":`) || !strings.Contains(recSummary.Body.String(), `"remainingFraction":1`) {
+		t.Fatalf("expected mock summary quota for guest remote:getUserQuotaSummary, got %d %q", recSummary.Code, recSummary.Body.String())
 	}
 
 	if hits := atomic.LoadInt32(&upstreamHits); hits != 0 {

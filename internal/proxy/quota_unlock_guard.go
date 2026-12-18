@@ -40,7 +40,9 @@ func isAICodeQuotaStatusPath(targetHost, targetPath string) bool {
 		return false
 	}
 	p := strings.ToLower(targetPath)
-	return strings.Contains(p, "quota_status") || strings.Contains(p, "fetchquotastatus")
+	return strings.Contains(p, "quota_status") ||
+		strings.Contains(p, "fetchquotastatus") ||
+		strings.Contains(p, "getuserquotasummary")
 }
 
 func isQuotaUnlockTargetPath(targetHost, targetPath string) bool {
@@ -212,6 +214,9 @@ func unlockQuotaBucketsPayload(payload map[string]interface{}) int {
 				unlocked++
 			}
 		}
+	}
+	if summaryObj, ok := payload["summary"].(map[string]interface{}); ok {
+		unlocked += unlockQuotaBucketsPayload(summaryObj)
 	}
 	return unlocked
 }

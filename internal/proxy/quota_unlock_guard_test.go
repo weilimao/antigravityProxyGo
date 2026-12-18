@@ -460,3 +460,28 @@ func TestProxyEndToEnd_RemoteRelayUnlocksQuotaResponse(t *testing.T) {
 		t.Fatalf("expected remote relay 429 retrieveUserQuotaSummary unlocked to 1, got code=%d body=%s", rec2.Code, rec2.Body.String())
 	}
 }
+
+func TestUnlockAICodeGetUserQuotaSummary(t *testing.T) {
+	tempDir := t.TempDir()
+	accMgr := account.NewManager()
+	accMgr.Init(tempDir)
+	accMgr.SetActiveChannel("antigravity")
+	accMgr.SetPoolMode(true)
+	accMgr.AddAccount(&account.Account{
+		ID:          "acc-healthy",
+		Email:       "healthy@gmail.com",
+		Provider:    "antigravity",
+		AccessToken: "ya29.healthy",
+		Enabled:     true,
+	})
+
+	h := newQuotaUnlockTestHandler(t, accMgr, nil)
+	raw := `{"summary":{"groups":[{"displayName":"Gemini Models","buckets":[{"displayName":"Five Hour Limit","resetTime":"2099-01-01T00:00:00Z"}]}]}}`
+	outBody, _, changed := h.unlockQuotaResponseIfNeeded("aicode.googleapis.com", "/v1main/remote:getUserQuotaSummary", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, []byte(raw))
+	if !changed {
+		t.Fatalf("expected remote:getUserQuotaSummary nested summary to be unlocked")
+	}
+	if !strings.Contains(string(outBody), `"remainingFraction":1`) {
+		t.Fatalf("expected remainingFraction unlocked to 1, got %s", string(outBody))
+	}
+}

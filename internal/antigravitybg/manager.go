@@ -381,48 +381,39 @@ func (m *Manager) RestoreDefault(customPath string) ApplyResult {
 		}
 	}
 
-	bakPath := asarPath + ".bak"
-	if _, err := os.Stat(bakPath); err == nil {
-		// 直接从备份恢复
-		if err := copyFile(bakPath, asarPath); err != nil {
-			return ApplyResult{
-				Success: false,
-				Error:   fmt.Sprintf("从备份还原 app.asar 失败: %v", err),
-			}
-		}
-		// 删除备份标记
-		_ = os.Remove(bakPath)
-	} else {
-		// 无备份文件时，解包并移除补丁代码
-		tempDir, err := os.MkdirTemp("", "antigravity_bg_restore_*")
-		if err != nil {
-			return ApplyResult{
-				Success: false,
-				Error:   fmt.Sprintf("创建临时目录失败: %v", err),
-			}
-		}
-		defer os.RemoveAll(tempDir)
-
-		if err := m.asarHandler.ExtractAsar(asarPath, tempDir); err != nil {
-			return ApplyResult{
-				Success: false,
-				Error:   fmt.Sprintf("解包 app.asar 失败: %v", err),
-			}
-		}
-
-		preloadPath := filepath.Join(tempDir, "dist", "preload.js")
-		if b, err := os.ReadFile(preloadPath); err == nil {
-			cleaned := m.asarHandler.RemovePatchFromContent(string(b))
-			_ = os.WriteFile(preloadPath, []byte(cleaned), 0644)
-		}
-
-		if err := m.asarHandler.PackAsar(tempDir, asarPath); err != nil {
-			return ApplyResult{
-				Success: false,
-				Error:   fmt.Sprintf("重新打包 app.asar 失败: %v", err),
-			}
+	// 始终采用局部剥离策略还原壁纸补丁，避免用整包 .bak 覆写用户的个性化插件或代理补丁
+	tempDir, err := os.MkdirTemp("", "antigravity_bg_restore_*")
+	if err != nil {
+		return ApplyResult{
+			Success: false,
+			Error:   fmt.Sprintf("创建临时目录失败: %v", err),
 		}
 	}
+	defer os.RemoveAll(tempDir)
+
+	if err := m.asarHandler.ExtractAsar(asarPath, tempDir); err != nil {
+		return ApplyResult{
+			Success: false,
+			Error:   fmt.Sprintf("解包 app.asar 失败: %v", err),
+		}
+	}
+
+	preloadPath := filepath.Join(tempDir, "dist", "preload.js")
+	if b, err := os.ReadFile(preloadPath); err == nil {
+		cleaned := m.asarHandler.RemovePatchFromContent(string(b))
+		_ = os.WriteFile(preloadPath, []byte(cleaned), 0644)
+	}
+	_ = m.asarHandler.RemoveCustomSchemePatch(tempDir)
+
+	if err := m.asarHandler.PackAsar(tempDir, asarPath); err != nil {
+		return ApplyResult{
+			Success: false,
+			Error:   fmt.Sprintf("重新打包 app.asar 失败: %v", err),
+		}
+	}
+
+	// 清理壁纸备份标记，使状态探测归位
+	_ = os.Remove(asarPath + ".bak")
 
 	m.cachedConfig.Enabled = false
 	_ = m.saveStoredConfig(m.cachedConfig)

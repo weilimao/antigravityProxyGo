@@ -48,7 +48,7 @@ func isRealModelRequest(path string) bool {
 	return strings.Contains(p, "generatecontent") ||
 		strings.Contains(p, "generatetext") ||
 		strings.Contains(p, "tabchat") ||
-		strings.Contains(p, "predict")
+		isPredictActionPath(p)
 }
 
 func isAgentRequest(path string) bool {

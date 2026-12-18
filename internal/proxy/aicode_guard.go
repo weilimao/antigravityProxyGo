@@ -39,6 +39,9 @@ var (
 		"reportcapsuleevent",
 		"reportcapsuleheartbeat",
 		"registerinteraction",
+		"reportconversationfocus",
+		"reportenvironmentsidecars",
+		"reportagentremotesessionpresence",
 	}
 )
 
@@ -81,6 +84,7 @@ func isAICodeTelemetryOrShadowPath(targetPath string) bool {
 		"setusersettings",
 		"updateusersettings",
 		"setuseraccountsettings",
+		"setclisettings",
 		"setcodeassistglobalusersetting",
 	} {
 		if strings.Contains(p, extra) {
@@ -173,6 +177,13 @@ func (h *ProxyHandler) handleAICodeGuard(w http.ResponseWriter, r *http.Request,
 			writeJSONBytes(w, http.StatusOK, buildMockUserInfoResponse())
 		case strings.Contains(p, "listexperiments"):
 			writeJSONBytes(w, http.StatusOK, buildMockExperimentsResponse())
+		case strings.Contains(p, "getuserquotasummary"):
+			summaryJSON := buildRetrieveUserQuotaMockResponse("/v1internal:retrieveUserQuotaSummary", true)
+			mockQuota := make([]byte, 0, len(summaryJSON)+16)
+			mockQuota = append(mockQuota, `{"summary":`...)
+			mockQuota = append(mockQuota, summaryJSON...)
+			mockQuota = append(mockQuota, '}')
+			writeJSONBytes(w, http.StatusOK, mockQuota)
 		case strings.Contains(p, "quota_status") || strings.Contains(p, "fetchquotastatus") || strings.Contains(p, "retrieveuserquota"):
 			mockQuota := []byte(`{"groups":[{"displayName":"Gemini Models","buckets":[{"displayName":"Five Hour Limit","remainingFraction":1.0}]}]}`)
 			writeJSONBytes(w, http.StatusOK, mockQuota)

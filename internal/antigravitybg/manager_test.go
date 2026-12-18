@@ -232,6 +232,51 @@ function startLanguageServer(env) {
 	}
 }
 
+func TestAsarHandler_RemoveCustomSchemePatchPreservesUserCode(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "antigravity_cs_test_*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	distDir := filepath.Join(tempDir, "dist")
+	if err := os.MkdirAll(distDir, 0755); err != nil {
+		t.Fatalf("failed to create dist dir: %v", err)
+	}
+
+	origCS := `electron_1.protocol.registerSchemesAsPrivileged([
+    { scheme: 'user-custom-plugin', privileges: { standard: true } },
+]);
+function registerCustomSchemeHandlers() {
+    /* USER_PLUGIN_SCHEME_HANDLER */
+    electron_1.protocol.handle('user-custom-plugin', () => new Response('ok'));
+}
+`
+	csPath := filepath.Join(distDir, "customScheme.js")
+	if err := os.WriteFile(csPath, []byte(origCS), 0644); err != nil {
+		t.Fatalf("failed to write mock customScheme.js: %v", err)
+	}
+
+	handler := NewAsarHandler()
+	if err := handler.PatchCustomScheme(tempDir); err != nil {
+		t.Fatalf("PatchCustomScheme failed: %v", err)
+	}
+
+	patchedBytes, _ := os.ReadFile(csPath)
+	if !strings.Contains(string(patchedBytes), "ag-media") || !strings.Contains(string(patchedBytes), "user-custom-plugin") {
+		t.Fatalf("expected both ag-media and user-custom-plugin in patched customScheme.js")
+	}
+
+	if err := handler.RemoveCustomSchemePatch(tempDir); err != nil {
+		t.Fatalf("RemoveCustomSchemePatch failed: %v", err)
+	}
+
+	restoredBytes, _ := os.ReadFile(csPath)
+	if string(restoredBytes) != origCS {
+		t.Fatalf("expected customScheme.js cleanly restored to %q, got %q", origCS, string(restoredBytes))
+	}
+}
+
 func TestManager_SyncThemeToSettings(t *testing.T) {
 	tempDir, err := os.MkdirTemp("", "antigravity_theme_test_*")
 	if err != nil {

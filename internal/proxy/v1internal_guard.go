@@ -69,12 +69,14 @@ func (h *ProxyHandler) handleV1InternalPeripheralGuard(w http.ResponseWriter, ta
 		return true
 	}
 
-	// v2.37.0 新增 /v1internal:claimBankedQuotaReset 及 v2.41.1 用户设置写入接口：
+	// v2.37.0 新增 /v1internal:claimBankedQuotaReset、v2.41.1 用户设置写入及 v2.42.0 BattleMode 外围请求：
 	// 免登录态本地静默消化，防止无效占位 Token 直穿 Google 上游；
 	// 已登录原生账号态保持直连透传，不经号池切号误操作其它账号。
 	if !isGoogleAuth {
 		p := strings.ToLower(targetPath)
 		if strings.Contains(p, "claimbankedquotareset") ||
+			strings.Contains(p, "battlemodeautotrigger") ||
+			strings.Contains(p, "battlemodeoverrides") ||
 			strings.Contains(p, "setuseraccountsettings") ||
 			strings.Contains(p, "setusersettings") ||
 			strings.Contains(p, "updateusersettings") ||
