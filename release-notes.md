@@ -1,3 +1,20 @@
+### v1.9.0 更新日志
+
+- **新增「悠闲托管（Idle Hosting）」Antigravity 定时与前置门禁任务调度（重点）**：
+  - **本地工作区发现与会话精确派发**：自动探测本机 Antigravity 工作区与 `projectId` 映射，支持按计划间隔或手动触发向目标项目精确派发会话任务，支持暂停/恢复、窗口聚焦与独立执行日志留存；
+  - **Goja JS 前置脚本沙箱、高亮预览与结果注入**：内置安全隔离的 JavaScript 执行沙箱（支持 `http`、`fs`、`exec`、`sleep` 及 `console`），支持先执行前置脚本判定门禁再派发；支持返回全量业务结果并在勾选「接收前置脚本返回结果并派发给会话」后将结果带入派发指令（兼容 `{{scriptResult}}` / `{{preScriptResult}}` 占位符或末尾追加），提供语法高亮预览弹窗与试运行结果预览；
+  - **内置 `antigravity-hosting` MCP 服务与一键同步配置**：内置本地 HTTP/SSE MCP 服务（默认 `127.0.0.1:18766`）及 `--mcp` Stdio 桥接，支持由 AI 助手直接编写、调试并保存前置脚本与托管任务；支持动态定位用户主目录并同步更新 `~/.gemini/config/mcp_config.json` 与 `~/.gemini/antigravity/mcp_config.json`（自动备份 `.bak` 且保留既有配置）。
+
+- **Antigravity v2.42.0 客户端指纹与外围接口适配**：
+  - **默认版本号升级**：内置默认 Hub/客户端版本升级至 `2.42.0`（构建号 `cl=1047352452`）；
+  - **外围遥测拦截与配额摘要兼容**：补充 `reportConversationFocus`、`reportEnvironmentSidecars`、`reportAgentRemoteSessionPresence`、`setCliSettings`、免登录态 `battleModeAutoTrigger` / `battleModeOverrides` 等接口拦截，以及 `getUserQuotaSummary` 模拟响应与配额解锁支持。
+
+- **ASAR 代理补丁局部重写与壁纸精确还原加固**：
+  - **ASAR 局部重写与完整性校验同步**：代理补丁改为仅局部重写目标 `dist/languageServer.js` 并同步重算 SHA256 `integrity` 分块哈希，保留包内其他插件与自定义资源；
+  - **壁纸补丁精确剥离**：还原默认壁纸时从 `dist/preload.js` 与 `dist/customScheme.js` 精确剥离壁纸注入与 `ag-media` 协议处理器，避免整包覆盖破坏已有修改。
+
+---
+
 ### v1.8.1 更新日志
 
 - **AICode / v1internal 全双工 gRPC 流式透传与遥测护栏加固**：
