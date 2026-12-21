@@ -1,6 +1,6 @@
 <template>
-  <div class="border-t border-outline-variant/20 pt-4">
-    <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+  <div :class="[noTopBorder ? '' : 'border-t border-outline-variant/20 pt-4', fillHeight && enabled ? 'flex flex-col flex-1' : '']">
+    <div class="shrink-0 flex flex-wrap items-center justify-between gap-2 mb-2">
       <div class="flex items-center gap-2">
         <input
           id="hostingPreScriptEnabled"
@@ -57,12 +57,12 @@
       </div>
     </div>
 
-    <div class="text-[11px] text-outline dark:text-slate-400 mb-2">
+    <div class="shrink-0 text-[11px] text-outline dark:text-slate-400 mb-2">
       {{ t('hostingPreScriptHint') }}
       <span class="text-primary dark:text-primary-fixed-dim">（也可通过「AI MCP 接入」让 AI 自动编写、试运行并写入此脚本）</span>
     </div>
 
-    <div v-if="enabled" class="space-y-2">
+    <div v-if="enabled" :class="fillHeight ? 'flex-1 flex flex-col gap-2' : 'space-y-2'">
       <textarea
         :value="script"
         @input="$emit('update:script', ($event.target as HTMLTextAreaElement).value)"
@@ -70,10 +70,13 @@
         rows="7"
         spellcheck="false"
         placeholder="// 返回 true 才派发任务，返回 false 则跳过本轮&#10;const res = http.get('http://127.0.0.1:8080/api/bugs?projectId=20&status=new');&#10;const data = res.json();&#10;console.log('待处理数量:', data.total);&#10;return res.ok && data.total > 0;"
-        class="w-full px-3.5 py-2.5 bg-slate-900 dark:bg-[#0f1422] border border-outline-variant/40 rounded-xl text-[12px] font-mono text-slate-100 focus:outline-none focus:border-primary leading-relaxed"
+        :class="[
+          fillHeight ? 'flex-1 min-h-[220px] resize-y' : 'min-h-[160px] resize-y',
+          'w-full px-3.5 py-2.5 bg-slate-900 dark:bg-[#0f1422] border border-outline-variant/40 rounded-xl text-[12px] font-mono text-slate-100 focus:outline-none focus:border-primary leading-relaxed'
+        ]"
       ></textarea>
 
-      <div class="px-3 py-2 rounded-lg bg-slate-50 dark:bg-white/5 border border-outline-variant/30 text-[10.5px] text-outline dark:text-slate-400 font-mono leading-relaxed">
+      <div class="shrink-0 px-3 py-2 rounded-lg bg-slate-50 dark:bg-white/5 border border-outline-variant/30 text-[10.5px] text-outline dark:text-slate-400 font-mono leading-relaxed">
         可用对象: <span class="text-on-surface dark:text-slate-200">ctx</span> (taskId, taskName, workspacePath, triggerSource) ·
         <span class="text-on-surface dark:text-slate-200">http.get/post/request</span> ·
         <span class="text-on-surface dark:text-slate-200">fs.exists/readText</span> ·
@@ -90,7 +93,7 @@
           : (testResult.proceed
             ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
             : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300')"
-        class="px-3.5 py-2.5 rounded-xl border text-[11.5px] space-y-1.5"
+        class="shrink-0 px-3.5 py-2.5 rounded-xl border text-[11.5px] space-y-1.5"
       >
         <div class="flex items-center justify-between gap-2 font-bold">
           <span>
@@ -145,6 +148,8 @@ const props = defineProps<{
   workspaceUri: string;
   workspacePath: string;
   prompt: string;
+  noTopBorder?: boolean;
+  fillHeight?: boolean;
 }>();
 
 const emit = defineEmits<{

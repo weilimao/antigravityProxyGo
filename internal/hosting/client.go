@@ -9,9 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -22,9 +25,13 @@ const (
 
 // HubClient 负责发现本地 Antigravity LanguageServer Hub 并通过 Connect HTTP+JSON RPC 派发 /goal 任务。
 type HubClient struct {
-	daemonDir  string
-	storageDir string
-	httpClient *http.Client
+	daemonDir     string
+	storageDir    string
+	httpClient    *http.Client
+	hubMu         sync.RWMutex
+	cachedHub     *HubInstance
+	discoverGroup singleflight.Group
+	scanCount     atomic.Int64
 }
 
 // NewHubClient 创建默认 HubClient，直连本机 127.0.0.1（绕过系统代理）。
@@ -57,75 +64,6 @@ func NewHubClientWithDirs(daemonDir, storageDir string, httpClient *http.Client)
 		storageDir: storageDir,
 		httpClient: httpClient,
 	}
-}
-
-type hubFileCandidate struct {
-	inst    HubInstance
-	modTime time.Time
-}
-
-// DiscoverHub 扫描 ~/.gemini/antigravity/daemon/hub_*.json，优先选择主桌面端 language_server 并通过健康探针校验存活。
-func (c *HubClient) DiscoverHub(ctx context.Context) (*HubInstance, error) {
-	entries, err := os.ReadDir(c.daemonDir)
-	if err != nil {
-		return nil, fmt.Errorf("未找到 Antigravity daemon 目录 (%s): %w", c.daemonDir, err)
-	}
-
-	var candidates []hubFileCandidate
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if !strings.HasPrefix(name, "hub_") || !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		fullPath := filepath.Join(c.daemonDir, name)
-		data, err := os.ReadFile(fullPath)
-		if err != nil {
-			continue
-		}
-		var inst HubInstance
-		if err := json.Unmarshal(data, &inst); err != nil {
-			continue
-		}
-		if inst.HTTPPort <= 0 || inst.CSRFToken == "" {
-			continue
-		}
-		inst.FileName = name
-		info, err := entry.Info()
-		var modTime time.Time
-		if err == nil {
-			modTime = info.ModTime()
-		}
-		candidates = append(candidates, hubFileCandidate{inst: inst, modTime: modTime})
-	}
-
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("未发现可用的 Antigravity hub 配置，请确认已启动 Antigravity 客户端")
-	}
-
-	// 优先选择桌面主进程 (SubclientType == "")，再按最近更新时间降序探测
-	sort.Slice(candidates, func(i, j int) bool {
-		iMain := candidates[i].inst.SubclientType == ""
-		jMain := candidates[j].inst.SubclientType == ""
-		if iMain != jMain {
-			return iMain
-		}
-		return candidates[i].modTime.After(candidates[j].modTime)
-	})
-
-	for _, cand := range candidates {
-		probeCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-		err := c.doRPC(probeCtx, &cand.inst, "GetWorkspaceInfos", map[string]any{}, nil)
-		cancel()
-		if err == nil {
-			instCopy := cand.inst
-			return &instCopy, nil
-		}
-	}
-
-	return nil, fmt.Errorf("未检测到在线的 Antigravity 桌面端服务，请先打开 Antigravity 客户端")
 }
 
 func (c *HubClient) doRPC(ctx context.Context, inst *HubInstance, method string, reqBody any, respOut any) error {
