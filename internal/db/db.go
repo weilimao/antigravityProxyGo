@@ -202,6 +202,7 @@ func runMigrations(db *sql.DB, dataDir string) error {
 			pre_script_enabled INTEGER NOT NULL DEFAULT 0,
 			pre_script TEXT NOT NULL DEFAULT '',
 			pre_script_inject_result INTEGER NOT NULL DEFAULT 0,
+			concurrency_policy TEXT NOT NULL DEFAULT 'self',
 			enabled INTEGER NOT NULL DEFAULT 1,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
@@ -262,10 +263,11 @@ func runMigrations(db *sql.DB, dataDir string) error {
 	_, _ = db.Exec(`ALTER TABLE benchmark_results ADD COLUMN status_code INTEGER NOT NULL DEFAULT 0;`)
 	// auto_trigger_tasks: 存量数据库平滑升级, 补充 account_models 字段 (各账号独立模型映射)
 	_, _ = db.Exec(`ALTER TABLE auto_trigger_tasks ADD COLUMN account_models TEXT DEFAULT '{}';`)
-	// hosting_tasks: 存量数据库平滑升级, 补充 JS 前置检查脚本字段
+	// hosting_tasks: 存量数据库平滑升级, 补充 JS 前置检查脚本字段与并发策略字段
 	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN pre_script_enabled INTEGER NOT NULL DEFAULT 0;`)
 	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN pre_script TEXT NOT NULL DEFAULT '';`)
 	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN pre_script_inject_result INTEGER NOT NULL DEFAULT 0;`)
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN concurrency_policy TEXT NOT NULL DEFAULT 'self';`)
 
 	// --- Versioned Migrations ---
 	migrationVersion := getMigrationVersion(db)

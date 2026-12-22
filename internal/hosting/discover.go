@@ -20,8 +20,9 @@ const (
 )
 
 type hubFileCandidate struct {
-	inst    HubInstance
-	modTime time.Time
+	inst     HubInstance
+	modTime  time.Time
+	procTier hubProcessTier
 }
 
 // isDesktopMainHub 判断实例是否属于桌面端主 language_server。
@@ -31,13 +32,16 @@ func isDesktopMainHub(subclientType string) bool {
 	return s == "" || s == "hub"
 }
 
-// sortHubCandidates 按“桌面主进程优先 → 修改时间降序 → 文件名降序”稳定排序候选实例。
+// sortHubCandidates 按“主进程类型优先 → 桌面端 language_server 优先于 IDE agy --hub → 修改时间降序 → 文件名降序”稳定排序候选实例。
 func sortHubCandidates(candidates []hubFileCandidate) {
 	sort.Slice(candidates, func(i, j int) bool {
 		iMain := isDesktopMainHub(candidates[i].inst.SubclientType)
 		jMain := isDesktopMainHub(candidates[j].inst.SubclientType)
 		if iMain != jMain {
 			return iMain
+		}
+		if candidates[i].procTier != candidates[j].procTier {
+			return candidates[i].procTier < candidates[j].procTier
 		}
 		if !candidates[i].modTime.Equal(candidates[j].modTime) {
 			return candidates[i].modTime.After(candidates[j].modTime)
@@ -91,6 +95,7 @@ func (c *HubClient) loadHubCandidates() ([]hubFileCandidate, error) {
 		return nil, fmt.Errorf("未找到 Antigravity daemon 目录 (%s): %w", c.daemonDir, err)
 	}
 
+	procSnapshot := c.snapshotProcesses()
 	candidates := make([]hubFileCandidate, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -117,7 +122,16 @@ func (c *HubClient) loadHubCandidates() ([]hubFileCandidate, error) {
 		if info, err := entry.Info(); err == nil {
 			modTime = info.ModTime()
 		}
-		candidates = append(candidates, hubFileCandidate{inst: inst, modTime: modTime})
+		var procInfo hubProcessInfo
+		var procOK bool
+		if inst.PID > 0 && procSnapshot != nil {
+			procInfo, procOK = procSnapshot[inst.PID]
+		}
+		candidates = append(candidates, hubFileCandidate{
+			inst:     inst,
+			modTime:  modTime,
+			procTier: classifyHubProcess(procInfo, procOK),
+		})
 	}
 
 	if len(candidates) == 0 {

@@ -112,6 +112,7 @@ func listToolDefinitions() []mcpTool {
 					"preScriptEnabled":      map[string]any{"type": "boolean", "description": "是否启用前置检查脚本"},
 					"preScript":             map[string]any{"type": "string", "description": "前置检查 JS 脚本内容"},
 					"preScriptInjectResult": map[string]any{"type": "boolean", "description": "是否接收前置脚本返回结果并附带派发给会话"},
+					"concurrencyPolicy":     map[string]any{"type": "string", "enum": []string{"self", "allow", "workspace"}, "description": "并发控制策略：self(默认，仅防本任务自身重入，工作区手动会话不阻塞)、allow(完全允许并发)、workspace(工作区级串行)"},
 					"enabled":               map[string]any{"type": "boolean", "description": "是否启用定时调度"},
 					"validatePreScript": map[string]any{"type": "boolean", "description": "启用前置脚本时是否保存前先做沙箱校验，默认 true"},
 				},
@@ -130,7 +131,7 @@ func listToolDefinitions() []mcpTool {
 		},
 		{
 			Name:        "hosting_run_task",
-			Description: "立即触发执行一次指定的托管任务（仍会执行工作区空闲检查与前置检查脚本门禁）。",
+			Description: "立即触发执行一次指定的托管任务（仍会执行任务并发策略检查与前置检查脚本门禁）。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -335,6 +336,7 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 		PreScriptEnabled      *bool   `json:"preScriptEnabled"`
 		PreScript             *string `json:"preScript"`
 		PreScriptInjectResult *bool   `json:"preScriptInjectResult"`
+		ConcurrencyPolicy     *string `json:"concurrencyPolicy"`
 		Enabled               *bool   `json:"enabled"`
 		ValidatePreScript *bool   `json:"validatePreScript"`
 	}
@@ -354,11 +356,12 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 		task = *existing
 	} else {
 		task = db.HostingTask{
-			EnableGoal:      true,
-			ScheduleType:    "interval",
-			IntervalSeconds: 1800,
-			DailyTime:       "02:00",
-			Enabled:         true,
+			EnableGoal:        true,
+			ScheduleType:      "interval",
+			IntervalSeconds:   1800,
+			DailyTime:         "02:00",
+			ConcurrencyPolicy: hosting.ConcurrencyPolicySelf,
+			Enabled:           true,
 		}
 	}
 
@@ -423,6 +426,15 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 	}
 	if args.PreScriptInjectResult != nil {
 		task.PreScriptInjectResult = *args.PreScriptInjectResult
+	}
+	if args.ConcurrencyPolicy != nil {
+		if !hosting.IsValidConcurrencyPolicy(*args.ConcurrencyPolicy) {
+			return nil, true, fmt.Errorf("concurrencyPolicy 无效，仅支持 self / allow / workspace")
+		}
+		task.ConcurrencyPolicy = hosting.NormalizeConcurrencyPolicy(*args.ConcurrencyPolicy)
+	}
+	if task.ConcurrencyPolicy == "" {
+		task.ConcurrencyPolicy = hosting.ConcurrencyPolicySelf
 	}
 	if args.Enabled != nil {
 		task.Enabled = *args.Enabled

@@ -304,3 +304,183 @@ func TestDiscoverHub_TimeoutReturnsExplicitError(t *testing.T) {
 		t.Fatalf("timeout must not be disguised as client-not-started error, got %q", status.Error)
 	}
 }
+
+func TestClassifyHubProcess(t *testing.T) {
+	cases := []struct {
+		name string
+		info hubProcessInfo
+		ok   bool
+		want hubProcessTier
+	}{
+		{
+			name: "desktop language_server under Antigravity.exe",
+			info: hubProcessInfo{ExeName: "language_server.exe", ParentExeName: "Antigravity.exe"},
+			ok:   true,
+			want: hubTierDesktopLS,
+		},
+		{
+			name: "desktop platform-suffixed language_server without parent",
+			info: hubProcessInfo{ExeName: "language_server_windows_x64.exe", ParentExeName: ""},
+			ok:   true,
+			want: hubTierDesktopLS,
+		},
+		{
+			name: "language_server spawned by Antigravity IDE",
+			info: hubProcessInfo{ExeName: "language_server.exe", ParentExeName: "Antigravity IDE.exe"},
+			ok:   true,
+			want: hubTierIDEHub,
+		},
+		{
+			name: "agy.exe spawned by Antigravity IDE",
+			info: hubProcessInfo{ExeName: "agy.exe", ParentExeName: "Antigravity IDE.exe"},
+			ok:   true,
+			want: hubTierIDEHub,
+		},
+		{
+			name: "standalone agy binary",
+			info: hubProcessInfo{ExeName: "agy", ParentExeName: "bash"},
+			ok:   true,
+			want: hubTierIDEHub,
+		},
+		{
+			name: "unrelated reused pid process",
+			info: hubProcessInfo{ExeName: "chrome.exe", ParentExeName: "explorer.exe"},
+			ok:   true,
+			want: hubTierUnknown,
+		},
+		{
+			name: "missing process info",
+			info: hubProcessInfo{},
+			ok:   false,
+			want: hubTierUnknown,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyHubProcess(tc.info, tc.ok); got != tc.want {
+				t.Fatalf("classifyHubProcess(%+v, %v) = %d, want %d", tc.info, tc.ok, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDiscoverHub_PrefersDesktopLSOverNewerIDEHub(t *testing.T) {
+	var desktopHits atomic.Int64
+	var ideHits atomic.Int64
+
+	desktopSrv := newMockHubServer(t, "desktop-tok", func(*http.Request) { desktopHits.Add(1) })
+	ideSrv := newMockHubServer(t, "ide-tok", func(*http.Request) { ideHits.Add(1) })
+
+	daemonDir := t.TempDir()
+	base := time.Now().Add(-20 * time.Minute)
+	desktopPort := serverPort(t, desktopSrv)
+	idePort := serverPort(t, ideSrv)
+	// 复现真实场景：桌面端 language_server.exe (10:12) 早于 IDE 拉起的 agy.exe (10:26)，且两者 subclientType 均为 "hub"
+	writeHubFile(t, daemonDir, "hub_desktop.json", desktopPort, 12448, "2.42.0", "desktop-tok", "hub", base)
+	writeHubFile(t, daemonDir, "hub_ide.json", idePort, 46788, "2.42.0", "ide-tok", "hub", base.Add(13*time.Minute))
+
+	client := NewHubClientWithDirs(daemonDir, t.TempDir(), desktopSrv.Client())
+	client.lookupProcesses = func() map[int]hubProcessInfo {
+		return map[int]hubProcessInfo{
+			12448: {ExeName: "language_server.exe", ParentExeName: "Antigravity.exe"},
+			46788: {ExeName: "agy.exe", ParentExeName: "Antigravity IDE.exe"},
+		}
+	}
+
+	inst, err := client.DiscoverHub(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverHub failed: %v", err)
+	}
+	if inst.HTTPPort != desktopPort || inst.PID != 12448 {
+		t.Fatalf("expected desktop language_server port %d (pid 12448), got %+v", desktopPort, inst)
+	}
+	if desktopHits.Load() != 1 || ideHits.Load() != 0 {
+		t.Fatalf("expected only desktop LS probed, got desktop=%d ide=%d", desktopHits.Load(), ideHits.Load())
+	}
+}
+
+func TestDiscoverHub_PrefersDesktopLSOverIDELanguageServer(t *testing.T) {
+	var desktopHits atomic.Int64
+	var ideHits atomic.Int64
+
+	desktopSrv := newMockHubServer(t, "desktop-ls-tok", func(*http.Request) { desktopHits.Add(1) })
+	ideSrv := newMockHubServer(t, "ide-ls-tok", func(*http.Request) { ideHits.Add(1) })
+
+	daemonDir := t.TempDir()
+	base := time.Now().Add(-10 * time.Minute)
+	desktopPort := serverPort(t, desktopSrv)
+	writeHubFile(t, daemonDir, "hub_desktop_ls.json", desktopPort, 100, "2.42.0", "desktop-ls-tok", "hub", base)
+	writeHubFile(t, daemonDir, "hub_ide_ls.json", serverPort(t, ideSrv), 200, "2.42.0", "ide-ls-tok", "hub", base.Add(5*time.Minute))
+
+	client := NewHubClientWithDirs(daemonDir, t.TempDir(), desktopSrv.Client())
+	client.lookupProcesses = func() map[int]hubProcessInfo {
+		return map[int]hubProcessInfo{
+			100: {ExeName: "language_server.exe", ParentExeName: "Antigravity.exe"},
+			200: {ExeName: "language_server.exe", ParentExeName: "Antigravity IDE.exe"},
+		}
+	}
+
+	inst, err := client.DiscoverHub(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverHub failed: %v", err)
+	}
+	if inst.HTTPPort != desktopPort {
+		t.Fatalf("expected desktop Antigravity.exe child port %d, got %+v", desktopPort, inst)
+	}
+	if desktopHits.Load() != 1 || ideHits.Load() != 0 {
+		t.Fatalf("unexpected probe counts: desktop=%d ide=%d", desktopHits.Load(), ideHits.Load())
+	}
+}
+
+func TestDiscoverHub_FallsBackToIDEHubWhenDesktopLSOffline(t *testing.T) {
+	var ideHits atomic.Int64
+	ideSrv := newMockHubServer(t, "ide-only-tok", func(*http.Request) { ideHits.Add(1) })
+
+	daemonDir := t.TempDir()
+	base := time.Now().Add(-10 * time.Minute)
+	idePort := serverPort(t, ideSrv)
+	// 陈旧离线 PID（未在进程快照中）比在线 agy.exe 更新，验证活体 IDE hub 仍可第一时间被选中，不被死文件阻塞
+	writeHubFile(t, daemonDir, "hub_stale_newer.json", 1, 99991, "2.42.0", "dead-tok", "hub", base.Add(8*time.Minute))
+	writeHubFile(t, daemonDir, "hub_ide_live.json", idePort, 46788, "2.42.0", "ide-only-tok", "hub", base)
+
+	client := NewHubClientWithDirs(daemonDir, t.TempDir(), ideSrv.Client())
+	client.lookupProcesses = func() map[int]hubProcessInfo {
+		return map[int]hubProcessInfo{
+			46788: {ExeName: "agy.exe", ParentExeName: "Antigravity IDE.exe"},
+		}
+	}
+
+	inst, err := client.DiscoverHub(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverHub failed: %v", err)
+	}
+	if inst.HTTPPort != idePort || ideHits.Load() != 1 {
+		t.Fatalf("expected live IDE hub fallback port %d probed once, got inst=%+v hits=%d", idePort, inst, ideHits.Load())
+	}
+}
+
+func TestDiscoverHub_SnapshotUnavailableFallsBackToModTime(t *testing.T) {
+	var olderHits atomic.Int64
+	var newerHits atomic.Int64
+
+	olderSrv := newMockHubServer(t, "older-tok", func(*http.Request) { olderHits.Add(1) })
+	newerSrv := newMockHubServer(t, "newer-tok", func(*http.Request) { newerHits.Add(1) })
+
+	daemonDir := t.TempDir()
+	base := time.Now().Add(-10 * time.Minute)
+	newerPort := serverPort(t, newerSrv)
+	writeHubFile(t, daemonDir, "hub_older.json", serverPort(t, olderSrv), 11, "2.42.0", "older-tok", "hub", base)
+	writeHubFile(t, daemonDir, "hub_newer.json", newerPort, 22, "2.42.0", "newer-tok", "hub", base.Add(5*time.Minute))
+
+	client := NewHubClientWithDirs(daemonDir, t.TempDir(), newerSrv.Client())
+	client.lookupProcesses = func() map[int]hubProcessInfo { return nil }
+
+	inst, err := client.DiscoverHub(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverHub failed: %v", err)
+	}
+	if inst.HTTPPort != newerPort || newerHits.Load() != 1 || olderHits.Load() != 0 {
+		t.Fatalf("expected modTime fallback to select newer port %d, got inst=%+v olderHits=%d newerHits=%d", newerPort, inst, olderHits.Load(), newerHits.Load())
+	}
+}

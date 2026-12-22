@@ -24,6 +24,8 @@ export interface ModelOption {
   alias?: string;
 }
 
+export type HostingConcurrencyPolicy = 'self' | 'allow' | 'workspace';
+
 export interface HostingTask {
   id: number;
   name: string;
@@ -42,6 +44,7 @@ export interface HostingTask {
   preScriptEnabled: boolean;
   preScript: string;
   preScriptInjectResult: boolean;
+  concurrencyPolicy?: HostingConcurrencyPolicy;
   enabled: boolean;
   createdAt?: string;
 }

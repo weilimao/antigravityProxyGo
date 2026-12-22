@@ -1,6 +1,8 @@
 package db
 
 import (
+	"database/sql"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -46,23 +48,24 @@ func TestRepoHosting_CRUDAndLogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetHostingTask failed: %v", err)
 	}
-	if got == nil || got.Name != task.Name || !got.EnableGoal || got.WorkspaceURI != task.WorkspaceURI || !got.PreScriptEnabled || got.PreScript != "return true;" || !got.PreScriptInjectResult {
+	if got == nil || got.Name != task.Name || !got.EnableGoal || got.WorkspaceURI != task.WorkspaceURI || !got.PreScriptEnabled || got.PreScript != "return true;" || !got.PreScriptInjectResult || got.ConcurrencyPolicy != "self" {
 		t.Fatalf("unexpected task returned: %+v", got)
 	}
 
-	// Update pre-script fields
+	// Update pre-script & concurrency policy fields
 	got.PreScript = "return false;"
 	got.PreScriptEnabled = false
 	got.PreScriptInjectResult = false
+	got.ConcurrencyPolicy = "workspace"
 	if err := SaveHostingTask(got); err != nil {
 		t.Fatalf("SaveHostingTask(update) failed: %v", err)
 	}
 	gotUpdated, err := GetHostingTask(task.ID)
-	if err != nil || gotUpdated == nil || gotUpdated.PreScriptEnabled || gotUpdated.PreScript != "return false;" || gotUpdated.PreScriptInjectResult {
-		t.Fatalf("expected updated pre-script fields, got %+v err=%v", gotUpdated, err)
+	if err != nil || gotUpdated == nil || gotUpdated.PreScriptEnabled || gotUpdated.PreScript != "return false;" || gotUpdated.PreScriptInjectResult || gotUpdated.ConcurrencyPolicy != "workspace" {
+		t.Fatalf("expected updated pre-script & concurrency policy fields, got %+v err=%v", gotUpdated, err)
 	}
 
-	// Update schedule & status
+	// Update schedule & status (both nextRun+lastRun and nextRun-only must update last_cascade_id)
 	now := time.Now().Truncate(time.Second)
 	newNext := now.Add(1 * time.Hour)
 	if err := UpdateHostingTaskSchedule(task.ID, &newNext, &now, "cascade-abc-123", "running"); err != nil {
@@ -71,6 +74,14 @@ func TestRepoHosting_CRUDAndLogs(t *testing.T) {
 	got, _ = GetHostingTask(task.ID)
 	if got.LastCascadeID != "cascade-abc-123" || got.LastStatus != "running" {
 		t.Fatalf("schedule update mismatch: %+v", got)
+	}
+	nextOnly := now.Add(2 * time.Hour)
+	if err := UpdateHostingTaskSchedule(task.ID, &nextOnly, nil, "cascade-keep-999", "skipped"); err != nil {
+		t.Fatalf("UpdateHostingTaskSchedule(nextOnly) failed: %v", err)
+	}
+	got, _ = GetHostingTask(task.ID)
+	if got.LastCascadeID != "cascade-keep-999" || got.LastStatus != "skipped" {
+		t.Fatalf("nextOnly schedule update mismatch: %+v", got)
 	}
 
 	// Save & update run log
@@ -118,12 +129,56 @@ func TestRepoHosting_CRUDAndLogs(t *testing.T) {
 	if err := UpdateHostingRunLogStatus("cascade-wait-456", "waiting", "Waiting user confirmation", ""); err != nil {
 		t.Fatalf("UpdateHostingRunLogStatus(waiting) failed: %v", err)
 	}
+
+	// ListActiveHostingRunCascadeIDs should only return dispatched/waiting IDs for target taskID
+	_, _ = SaveHostingRunLog(&HostingRunLog{
+		TaskID:        task.ID,
+		TaskName:      task.Name,
+		WorkspacePath: task.WorkspacePath,
+		CascadeID:     "cascade-own-active",
+		TriggerSource: "timer",
+		Status:        "dispatched",
+		Message:       "Own active",
+		StartedAt:     now.Format(time.RFC3339),
+	})
+	_, _ = SaveHostingRunLog(&HostingRunLog{
+		TaskID:        task.ID,
+		TaskName:      task.Name,
+		WorkspacePath: task.WorkspacePath,
+		CascadeID:     "cascade-skipped-ext",
+		TriggerSource: "timer",
+		Status:        "skipped",
+		Message:       "External blocker",
+		StartedAt:     now.Format(time.RFC3339),
+	})
+	_, _ = SaveHostingRunLog(&HostingRunLog{
+		TaskID:        task.ID + 999,
+		TaskName:      "Other Task",
+		WorkspacePath: task.WorkspacePath,
+		CascadeID:     "cascade-other-task",
+		TriggerSource: "timer",
+		Status:        "dispatched",
+		Message:       "Other task active",
+		StartedAt:     now.Format(time.RFC3339),
+	})
+	activeIDs, err := ListActiveHostingRunCascadeIDs(task.ID)
+	if err != nil {
+		t.Fatalf("ListActiveHostingRunCascadeIDs failed: %v", err)
+	}
+	if len(activeIDs) != 2 || activeIDs[0] != "cascade-own-active" || activeIDs[1] != "cascade-wait-456" {
+		t.Fatalf("unexpected active IDs for task %d: %+v", task.ID, activeIDs)
+	}
+
 	if err := UpdateHostingRunLogStatus("cascade-wait-456", "paused", "Paused manually", time.Now().Format(time.RFC3339)); err != nil {
 		t.Fatalf("UpdateHostingRunLogStatus(paused) failed: %v", err)
 	}
 	logs, total, err = ListHostingRunLogs(10, 0)
-	if err != nil || total != 2 || logs[0].Status != "paused" {
-		t.Fatalf("expected waiting->paused transition, got total=%d logs=%+v err=%v", total, logs, err)
+	if err != nil || total != 5 {
+		t.Fatalf("expected 5 run logs after inserts, got total=%d logs=%+v err=%v", total, logs, err)
+	}
+	activeIDsAfterPause, err := ListActiveHostingRunCascadeIDs(task.ID)
+	if err != nil || len(activeIDsAfterPause) != 1 || activeIDsAfterPause[0] != "cascade-own-active" {
+		t.Fatalf("expected only cascade-own-active after pause, got %+v err=%v", activeIDsAfterPause, err)
 	}
 
 	// Toggle off
@@ -146,4 +201,54 @@ func TestRepoHosting_CRUDAndLogs(t *testing.T) {
 	if afterDel != nil {
 		t.Fatalf("expected nil after delete, got %+v", afterDel)
 	}
+}
+
+func TestRepoHosting_LegacySchemaMigration(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "antigravity.db")
+	legacyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite failed: %v", err)
+	}
+	_, err = legacyDB.Exec(`CREATE TABLE hosting_tasks (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		workspace_uri TEXT NOT NULL,
+		workspace_path TEXT NOT NULL,
+		prompt TEXT NOT NULL,
+		model_id TEXT NOT NULL DEFAULT '',
+		enable_goal INTEGER NOT NULL DEFAULT 1,
+		schedule_type TEXT NOT NULL DEFAULT 'interval',
+		interval_seconds INTEGER NOT NULL DEFAULT 3600,
+		daily_time TEXT NOT NULL DEFAULT '02:00',
+		next_run_time TEXT,
+		last_run_time TEXT,
+		last_cascade_id TEXT NOT NULL DEFAULT '',
+		last_status TEXT NOT NULL DEFAULT '',
+		enabled INTEGER NOT NULL DEFAULT 1,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+	INSERT INTO hosting_tasks (name, workspace_uri, workspace_path, prompt, enabled)
+	VALUES ('Legacy Task', 'file:///e:/GPT/legacy', 'e:\\GPT\\legacy', 'Do work', 1);`)
+	if err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("seed legacy schema failed: %v", err)
+	}
+	_ = legacyDB.Close()
+
+	if err := InitDB(tmpDir); err != nil {
+		t.Fatalf("InitDB migration failed: %v", err)
+	}
+	defer CloseDB()
+
+	tasks, err := ListHostingTasks()
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("expected 1 migrated task, got len=%d err=%v", len(tasks), err)
+	}
+	if tasks[0].ConcurrencyPolicy != "self" {
+		t.Fatalf("expected migrated task concurrency_policy='self', got %q", tasks[0].ConcurrencyPolicy)
+	}
+	defer func() {
+		_ = DeleteHostingTask(tasks[0].ID)
+	}()
 }

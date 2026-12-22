@@ -104,6 +104,24 @@
               </label>
             </div>
 
+            <!-- 并发策略 -->
+            <div>
+              <label class="block text-[11.5px] font-bold text-outline dark:text-outline-variant mb-1.5">
+                {{ t('hostingLabelConcurrency') }}
+              </label>
+              <select
+                v-model="form.concurrencyPolicy"
+                class="w-full px-3.5 py-2 bg-slate-50 dark:bg-[#141928] border border-outline-variant/40 rounded-xl text-[12.5px] text-on-surface dark:text-white focus:outline-none focus:border-primary cursor-pointer"
+              >
+                <option value="self">{{ t('hostingConcurrencySelf') }}</option>
+                <option value="allow">{{ t('hostingConcurrencyAllow') }}</option>
+                <option value="workspace">{{ t('hostingConcurrencyWorkspace') }}</option>
+              </select>
+              <div class="mt-1.5 text-[11px] text-outline dark:text-slate-400 leading-relaxed px-0.5">
+                {{ concurrencyPolicyHint }}
+              </div>
+            </div>
+
             <!-- 指定执行模型（独占整行，避免长名称截断） -->
             <div>
               <label class="block text-[11.5px] font-bold text-outline dark:text-outline-variant mb-1.5">
@@ -285,7 +303,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import type { HostingTask, ModelOption, WorkspaceProject } from '../../types/hosting';
+import type { HostingConcurrencyPolicy, HostingTask, ModelOption, WorkspaceProject } from '../../types/hosting';
 import i18n from '../../shared/i18n';
 import state from '../../ui/dashboardState';
 import HostingPreScriptEditor from '../hosting/HostingPreScriptEditor.vue';
@@ -331,6 +349,7 @@ const form = ref({
   preScriptEnabled: false,
   preScript: '',
   preScriptInjectResult: false,
+  concurrencyPolicy: 'self' as HostingConcurrencyPolicy,
   enabled: true,
 });
 
@@ -342,6 +361,12 @@ const selectedModelTitle = computed(() => {
   if (!form.value.modelId) return t('hostingModelDefault');
   const found = props.models.find((m) => m.modelId === form.value.modelId);
   return found ? `${found.label} (${found.modelId})` : form.value.modelId;
+});
+
+const concurrencyPolicyHint = computed(() => {
+  if (form.value.concurrencyPolicy === 'allow') return t('hostingConcurrencyHintAllow');
+  if (form.value.concurrencyPolicy === 'workspace') return t('hostingConcurrencyHintWorkspace');
+  return t('hostingConcurrencyHintSelf');
 });
 
 watch(
@@ -363,6 +388,7 @@ watch(
         preScriptEnabled: Boolean(task.preScriptEnabled),
         preScript: task.preScript || '',
         preScriptInjectResult: Boolean(task.preScriptInjectResult),
+        concurrencyPolicy: (task.concurrencyPolicy === 'allow' || task.concurrencyPolicy === 'workspace' ? task.concurrencyPolicy : 'self') as HostingConcurrencyPolicy,
         enabled: task.enabled,
       };
       intervalMinutes.value = Math.max(1, Math.round((task.intervalSeconds || 3600) / 60));
@@ -383,6 +409,7 @@ watch(
         preScriptEnabled: false,
         preScript: '',
         preScriptInjectResult: false,
+        concurrencyPolicy: 'self' as HostingConcurrencyPolicy,
         enabled: true,
       };
       intervalMinutes.value = 60;
@@ -445,6 +472,7 @@ function handleSubmit() {
     preScriptEnabled: form.value.preScriptEnabled,
     preScript: form.value.preScript,
     preScriptInjectResult: form.value.preScriptInjectResult,
+    concurrencyPolicy: form.value.concurrencyPolicy,
     enabled: form.value.enabled,
   });
 }

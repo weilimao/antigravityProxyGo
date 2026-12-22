@@ -25,6 +25,7 @@ type HostingTask struct {
 	PreScriptEnabled      bool       `json:"preScriptEnabled"`
 	PreScript             string     `json:"preScript"`
 	PreScriptInjectResult bool       `json:"preScriptInjectResult"`
+	ConcurrencyPolicy     string     `json:"concurrencyPolicy"` // "self" (default), "allow", "workspace"
 	Enabled               bool       `json:"enabled"`
 	CreatedAt       time.Time  `json:"createdAt"`
 }
@@ -60,6 +61,9 @@ func SaveHostingTask(task *HostingTask) error {
 	if task.DailyTime == "" {
 		task.DailyTime = "02:00"
 	}
+	if task.ConcurrencyPolicy == "" {
+		task.ConcurrencyPolicy = "self"
+	}
 
 	var nextStr, lastStr sql.NullString
 	if task.NextRunTime != nil {
@@ -90,13 +94,13 @@ func SaveHostingTask(task *HostingTask) error {
 		query := `INSERT INTO hosting_tasks (
 			name, workspace_uri, workspace_path, prompt, model_id, enable_goal,
 			schedule_type, interval_seconds, daily_time, next_run_time, last_run_time,
-			last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result, enabled
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result, concurrency_policy, enabled
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		res, err := GlobalDB.Exec(
 			query,
 			task.Name, task.WorkspaceURI, task.WorkspacePath, task.Prompt, task.ModelID, enableGoalInt,
 			task.ScheduleType, task.IntervalSeconds, task.DailyTime, nextStr, lastStr,
-			task.LastCascadeID, task.LastStatus, preScriptEnabledInt, task.PreScript, preScriptInjectResultInt, enabledInt,
+			task.LastCascadeID, task.LastStatus, preScriptEnabledInt, task.PreScript, preScriptInjectResultInt, task.ConcurrencyPolicy, enabledInt,
 		)
 		if err != nil {
 			return err
@@ -110,13 +114,13 @@ func SaveHostingTask(task *HostingTask) error {
 	query := `UPDATE hosting_tasks SET
 		name = ?, workspace_uri = ?, workspace_path = ?, prompt = ?, model_id = ?, enable_goal = ?,
 		schedule_type = ?, interval_seconds = ?, daily_time = ?, next_run_time = ?,
-		pre_script_enabled = ?, pre_script = ?, pre_script_inject_result = ?, enabled = ?
+		pre_script_enabled = ?, pre_script = ?, pre_script_inject_result = ?, concurrency_policy = ?, enabled = ?
 		WHERE id = ?`
 	_, err := GlobalDB.Exec(
 		query,
 		task.Name, task.WorkspaceURI, task.WorkspacePath, task.Prompt, task.ModelID, enableGoalInt,
 		task.ScheduleType, task.IntervalSeconds, task.DailyTime, nextStr,
-		preScriptEnabledInt, task.PreScript, preScriptInjectResultInt, enabledInt, task.ID,
+		preScriptEnabledInt, task.PreScript, preScriptInjectResultInt, task.ConcurrencyPolicy, enabledInt, task.ID,
 	)
 	return err
 }
@@ -132,7 +136,7 @@ func scanHostingTask(scanner interface {
 	err := scanner.Scan(
 		&task.ID, &task.Name, &task.WorkspaceURI, &task.WorkspacePath, &task.Prompt,
 		&task.ModelID, &enableGoalInt, &task.ScheduleType, &task.IntervalSeconds, &task.DailyTime,
-		&nextStr, &lastStr, &task.LastCascadeID, &task.LastStatus, &preScriptEnabledInt, &task.PreScript, &preScriptInjectResultInt, &enabledInt, &createdAtStr,
+		&nextStr, &lastStr, &task.LastCascadeID, &task.LastStatus, &preScriptEnabledInt, &task.PreScript, &preScriptInjectResultInt, &task.ConcurrencyPolicy, &enabledInt, &createdAtStr,
 	)
 	if err != nil {
 		return nil, err
@@ -141,6 +145,9 @@ func scanHostingTask(scanner interface {
 	task.EnableGoal = enableGoalInt == 1
 	task.PreScriptEnabled = preScriptEnabledInt == 1
 	task.PreScriptInjectResult = preScriptInjectResultInt == 1
+	if task.ConcurrencyPolicy == "" {
+		task.ConcurrencyPolicy = "self"
+	}
 	task.Enabled = enabledInt == 1
 
 	if nextStr.Valid && nextStr.String != "" {
@@ -163,7 +170,7 @@ func scanHostingTask(scanner interface {
 
 const hostingTaskSelectCols = `id, name, workspace_uri, workspace_path, prompt, model_id, enable_goal,
 	schedule_type, interval_seconds, daily_time, next_run_time, last_run_time,
-	last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result, enabled, created_at`
+	last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result, concurrency_policy, enabled, created_at`
 
 // ListHostingTasks 返回全部悠闲托管任务列表（按 ID 倒序）。
 func ListHostingTasks() ([]HostingTask, error) {
@@ -275,8 +282,8 @@ func UpdateHostingTaskSchedule(id int64, nextRun *time.Time, lastRun *time.Time,
 	}
 	if nextRun != nil {
 		_, err := GlobalDB.Exec(
-			"UPDATE hosting_tasks SET next_run_time = ?, last_status = ? WHERE id = ?",
-			nextStr, lastStatus, id,
+			"UPDATE hosting_tasks SET next_run_time = ?, last_cascade_id = ?, last_status = ? WHERE id = ?",
+			nextStr, lastCascadeID, lastStatus, id,
 		)
 		return err
 	}
@@ -351,6 +358,43 @@ func UpdateHostingRunLogStatus(cascadeID, status, message, finishedAt string) er
 		status, message, message, finishedAt, cascadeID,
 	)
 	return err
+}
+
+// ListActiveHostingRunCascadeIDs 查询指定任务名下仍处于 dispatched/waiting 状态的去重会话 ID（按最新记录倒序）。
+func ListActiveHostingRunCascadeIDs(taskID int64) ([]string, error) {
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+
+	if GlobalDB == nil {
+		return nil, fmt.Errorf("database not initialized")
+	}
+	if taskID <= 0 {
+		return []string{}, nil
+	}
+
+	rows, err := GlobalDB.Query(
+		`SELECT cascade_id FROM hosting_run_logs
+		 WHERE task_id = ? AND cascade_id != '' AND status IN ('dispatched', 'waiting')
+		 GROUP BY cascade_id
+		 ORDER BY MAX(id) DESC`,
+		taskID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	ids := []string{}
+	for rows.Next() {
+		var cid string
+		if err := rows.Scan(&cid); err != nil {
+			return nil, err
+		}
+		if cid != "" {
+			ids = append(ids, cid)
+		}
+	}
+	return ids, nil
 }
 
 // ListHostingRunLogs 分页查询托管执行日志。

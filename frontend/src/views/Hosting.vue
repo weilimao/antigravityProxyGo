@@ -206,6 +206,20 @@
                     <span>{{ t('hostingPreScriptBadge') }}</span>
                     <span v-if="task.preScriptInjectResult" class="opacity-80">· {{ t('hostingPreScriptInjectBadge') }}</span>
                   </span>
+                  <span
+                    v-if="task.concurrencyPolicy === 'allow'"
+                    class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
+                    :title="t('hostingConcurrencyHintAllow')"
+                  >
+                    <span>{{ t('hostingConcurrencyBadgeAllow') }}</span>
+                  </span>
+                  <span
+                    v-else-if="task.concurrencyPolicy === 'workspace'"
+                    class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold bg-slate-500/10 text-slate-600 dark:text-slate-300 border border-slate-500/25"
+                    :title="t('hostingConcurrencyHintWorkspace')"
+                  >
+                    <span>{{ t('hostingConcurrencyBadgeWorkspace') }}</span>
+                  </span>
                 </div>
                 <div class="text-[11px] text-outline dark:text-slate-400 mt-1 truncate max-w-[160px]" :title="task.modelId || t('hostingModelDefault')">
                   {{ modelDisplayName(task.modelId) }}
@@ -238,7 +252,7 @@
               <td class="p-3.5 text-right align-top whitespace-nowrap">
                 <div class="inline-flex items-center gap-1">
                   <button
-                    v-if="task.lastStatus === 'running' || task.lastStatus === 'waiting' || task.lastStatus === 'skipped'"
+                    v-if="task.lastStatus === 'running' || task.lastStatus === 'waiting'"
                     type="button"
                     @click="handleStopRun(task)"
                     :disabled="stoppingTaskId === task.id"

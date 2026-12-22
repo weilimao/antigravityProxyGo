@@ -103,6 +103,7 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			PreScriptEnabled      bool   `json:"preScriptEnabled"`
 			PreScript             string `json:"preScript"`
 			PreScriptInjectResult bool   `json:"preScriptInjectResult"`
+			ConcurrencyPolicy     string `json:"concurrencyPolicy"`
 			Enabled               bool   `json:"enabled"`
 		}
 		if len(args) > 0 {
@@ -148,6 +149,11 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 		if strings.TrimSpace(payload.DailyTime) == "" {
 			payload.DailyTime = "02:00"
 		}
+		if !hosting.IsValidConcurrencyPolicy(payload.ConcurrencyPolicy) {
+			data, _ := marshalResponse(map[string]interface{}{"success": false, "error": "无效的并发策略，仅支持 self / allow / workspace"})
+			return data, true, nil
+		}
+		payload.ConcurrencyPolicy = hosting.NormalizeConcurrencyPolicy(payload.ConcurrencyPolicy)
 
 		task := db.HostingTask{
 			ID:                    payload.ID,
@@ -163,6 +169,7 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			PreScriptEnabled:      payload.PreScriptEnabled,
 			PreScript:             payload.PreScript,
 			PreScriptInjectResult: payload.PreScriptInjectResult,
+			ConcurrencyPolicy:     payload.ConcurrencyPolicy,
 			Enabled:               payload.Enabled,
 		}
 

@@ -22,7 +22,7 @@ func (s *Scheduler) reconcileRunningTasks(tasks []db.HostingTask) {
 	}
 	shouldCheck := false
 	for _, t := range tasks {
-		if t.LastStatus == "running" || t.LastStatus == "waiting" || t.LastStatus == "skipped" || (t.LastStatus == "success" && t.LastCascadeID != "") {
+		if t.LastStatus == "running" || t.LastStatus == "waiting" || ((t.LastStatus == "success" || t.LastStatus == "skipped") && t.LastCascadeID != "") {
 			shouldCheck = true
 			break
 		}
@@ -76,24 +76,16 @@ func (s *Scheduler) reconcileRunningTasks(tasks []db.HostingTask) {
 			continue
 		}
 
-		// 双向自愈：若之前误判为 success/skipped，但对应会话（或被阻塞的工作区）在 Antigravity 实际仍活跃/等待确认，则纠偏状态
+		// 双向自愈：仅当本任务自身关联的 LastCascadeID 在 Antigravity 实际仍活跃/等待确认时纠偏状态，禁止抓取工作区无关会话
 		if t.LastStatus == "success" || t.LastStatus == "skipped" {
-			var activeSummary *CascadeSummary
-			if t.LastCascadeID != "" {
-				if summary, ok := summaries[t.LastCascadeID]; ok && isCascadeSummaryActive(summary) && summary.Status != "CASCADE_RUN_STATUS_CANCELING" {
-					copyItem := summary
-					activeSummary = &copyItem
-				}
-			}
-			if activeSummary == nil && t.LastStatus == "skipped" {
-				if activeList := findActiveCascadesFromSummaries(summaries, t.WorkspaceURI); len(activeList) > 0 && activeList[0].Status != "CASCADE_RUN_STATUS_CANCELING" {
-					copyItem := activeList[0]
-					activeSummary = &copyItem
-				}
-			}
-			if activeSummary == nil {
+			if t.LastCascadeID == "" {
 				continue
 			}
+			summary, ok := summaries[t.LastCascadeID]
+			if !ok || !isCascadeSummaryActive(summary) || summary.Status == "CASCADE_RUN_STATUS_CANCELING" {
+				continue
+			}
+			activeSummary := &summary
 
 			if activeSummary.IsWaitingUser {
 				waitMsg := "Antigravity 会话仍在等待人工确认"

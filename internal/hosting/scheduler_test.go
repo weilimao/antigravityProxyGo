@@ -91,15 +91,17 @@ func TestScheduler_RunTaskNowAndSkipBusyWorkspace(t *testing.T) {
 	sched := NewScheduler(client, nil, nil)
 
 	task := &db.HostingTask{
-		Name:            "Auto Fix Issues",
-		WorkspaceURI:    "file:///e:/GPT/busy-proj",
-		WorkspacePath:   `e:\GPT\busy-proj`,
-		Prompt:          "Fix issues",
-		ModelID:         "MODEL_PLACEHOLDER_M532",
-		EnableGoal:      true,
-		ScheduleType:    "interval",
-		IntervalSeconds: 3600,
-		Enabled:         true,
+		Name:              "Auto Fix Issues",
+		WorkspaceURI:      "file:///e:/GPT/busy-proj",
+		WorkspacePath:     `e:\GPT\busy-proj`,
+		Prompt:            "Fix issues",
+		ModelID:           "MODEL_PLACEHOLDER_M532",
+		EnableGoal:        true,
+		ScheduleType:      "interval",
+		IntervalSeconds:   3600,
+		LastCascadeID:     "c-own-prev",
+		ConcurrencyPolicy: ConcurrencyPolicyWorkspace,
+		Enabled:           true,
 	}
 	if err := db.SaveHostingTask(task); err != nil {
 		t.Fatalf("SaveHostingTask failed: %v", err)
@@ -109,19 +111,23 @@ func TestScheduler_RunTaskNowAndSkipBusyWorkspace(t *testing.T) {
 		_ = db.ClearHostingRunLogs()
 	}()
 
-	// 1. 当工作区忙碌时，应跳过派发并记 skipped 日志
+	// 1. workspace 模式下工作区忙碌时，应跳过派发、记 skipped 日志且不覆盖任务自身的 LastCascadeID
 	isBusy.Store(true)
 	if err := sched.RunTaskNow(task.ID); err != nil {
 		t.Fatalf("RunTaskNow (busy) failed: %v", err)
 	}
 	sched.wg.Wait()
 	if dispatchedCount.Load() != 0 {
-		t.Fatalf("expected 0 dispatches when workspace is busy, got %d", dispatchedCount.Load())
+		t.Fatalf("expected 0 dispatches when workspace is busy in workspace mode, got %d", dispatchedCount.Load())
 	}
 
 	logs, total, _ := db.ListHostingRunLogs(10, 0)
-	if total != 1 || logs[0].Status != "skipped" {
-		t.Fatalf("expected skipped log, got total=%d logs=%+v", total, logs)
+	if total != 1 || logs[0].Status != "skipped" || logs[0].CascadeID != "c-active" {
+		t.Fatalf("expected skipped log referencing c-active, got total=%d logs=%+v", total, logs)
+	}
+	gotSkipped, _ := db.GetHostingTask(task.ID)
+	if gotSkipped.LastStatus != "skipped" || gotSkipped.LastCascadeID != "c-own-prev" {
+		t.Fatalf("expected workspace skip to preserve c-own-prev and mark skipped, got %+v", gotSkipped)
 	}
 
 	// 2. 工作区空闲时，正常派发并更新 task 状态为 running

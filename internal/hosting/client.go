@@ -25,13 +25,14 @@ const (
 
 // HubClient 负责发现本地 Antigravity LanguageServer Hub 并通过 Connect HTTP+JSON RPC 派发 /goal 任务。
 type HubClient struct {
-	daemonDir     string
-	storageDir    string
-	httpClient    *http.Client
-	hubMu         sync.RWMutex
-	cachedHub     *HubInstance
-	discoverGroup singleflight.Group
-	scanCount     atomic.Int64
+	daemonDir       string
+	storageDir      string
+	httpClient      *http.Client
+	lookupProcesses hubProcessSnapshotFunc
+	hubMu           sync.RWMutex
+	cachedHub       *HubInstance
+	discoverGroup   singleflight.Group
+	scanCount       atomic.Int64
 }
 
 // NewHubClient 创建默认 HubClient，直连本机 127.0.0.1（绕过系统代理）。

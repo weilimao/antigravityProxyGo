@@ -11,7 +11,7 @@ import (
 	"antigravity-proxy/internal/db"
 )
 
-// Scheduler 负责「悠闲托管」定时任务的周期调度、工作区并发防重、前置脚本门禁、派发与完成状态跟踪。
+// Scheduler 负责「悠闲托管」定时任务的周期调度、任务并发策略控制、前置脚本门禁、派发与完成状态跟踪。
 type Scheduler struct {
 	client          *HubClient
 	preScriptRunner PreScriptRunner
@@ -221,31 +221,7 @@ func (s *Scheduler) StopTaskRun(taskID int64) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 
-	targetIDs := make([]string, 0, 2)
-	seen := make(map[string]bool)
-	addTarget := func(id string) {
-		id = strings.TrimSpace(id)
-		if id != "" && !seen[id] {
-			seen[id] = true
-			targetIDs = append(targetIDs, id)
-		}
-	}
-
-	if activeList, listErr := s.client.FindActiveCascadesInWorkspace(ctx, task.WorkspaceURI); listErr == nil {
-		for _, item := range activeList {
-			addTarget(item.CascadeID)
-		}
-	}
-	// 若 LastCascadeID 处于活跃态但未在工作区列表中命中，仍尝试精准取消
-	if task.LastCascadeID != "" && (task.LastStatus == "running" || task.LastStatus == "waiting") {
-		if summaries, sumErr := s.client.GetAllCascadeTrajectories(ctx); sumErr == nil {
-			if summary, ok := summaries[task.LastCascadeID]; ok && isCascadeActiveStatus(summary.Status) {
-				addTarget(task.LastCascadeID)
-			}
-		} else {
-			addTarget(task.LastCascadeID)
-		}
-	}
+	targetIDs := s.resolveStopTargetIDs(ctx, task)
 
 	stoppedCount := 0
 	var lastCancelErr error
@@ -263,9 +239,9 @@ func (s *Scheduler) StopTaskRun(taskID int64) (int, error) {
 		return 0, lastCancelErr
 	}
 
-	if task.LastStatus == "running" || task.LastStatus == "waiting" || task.LastStatus == "skipped" || stoppedCount > 0 {
+	if task.LastStatus == "running" || task.LastStatus == "waiting" || stoppedCount > 0 {
 		_ = db.UpdateHostingTaskStatus(task.ID, "paused")
-		if task.LastCascadeID != "" {
+		if task.LastCascadeID != "" && (task.LastStatus == "running" || task.LastStatus == "waiting") {
 			_ = db.UpdateHostingRunLogStatus(task.LastCascadeID, "paused", "已手动暂停本次任务执行", nowStr)
 		}
 	}
@@ -311,45 +287,9 @@ func (s *Scheduler) executeTask(task db.HostingTask, triggerSource string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// 防并发碰撞：若目标工作区已有正在执行的 Cascade 会话，自动跳过本轮定时器派发（手动触发同步真实状态并提示原因）
-	activeDetail, busyErr := s.client.FindActiveCascadeDetailInWorkspace(ctx, task.WorkspaceURI)
-	if busyErr == nil && activeDetail != nil {
-		syncedStatus := "running"
-		msg := fmt.Sprintf("目标工作区已有运行中的会话 (%s)，本轮自动跳过以避免并发冲突", activeDetail.CascadeID)
-		if activeDetail.IsWaitingUser {
-			syncedStatus = "waiting"
-			if activeDetail.WaitingSummary != "" {
-				msg = fmt.Sprintf("目标工作区当前会话 (%s) 正在等待人工确认 (%s)，已同步状态；请在 Antigravity 确认或点击任务右侧「暂停」后再重新派发", activeDetail.CascadeID, activeDetail.WaitingSummary)
-			} else {
-				msg = fmt.Sprintf("目标工作区当前会话 (%s) 正在等待人工确认，已同步状态；请在 Antigravity 确认或点击任务右侧「暂停」后再重新派发", activeDetail.CascadeID)
-			}
-		}
-		s.logf("⏭️ [悠闲托管] 任务 [%s] %s", task.Name, msg)
-		_, _ = db.SaveHostingRunLog(&db.HostingRunLog{
-			TaskID:        task.ID,
-			TaskName:      task.Name,
-			WorkspacePath: task.WorkspacePath,
-			CascadeID:     activeDetail.CascadeID,
-			TriggerSource: triggerSource,
-			Status:        "skipped",
-			Message:       msg,
-			StartedAt:     now.Format(time.RFC3339),
-			FinishedAt:    now.Format(time.RFC3339),
-		})
-		if triggerSource == "timer" {
-			if activeDetail.CascadeID != "" && activeDetail.CascadeID != task.LastCascadeID {
-				_ = db.UpdateHostingTaskSchedule(task.ID, nil, nil, activeDetail.CascadeID, syncedStatus)
-			}
-			_ = db.UpdateHostingTaskSchedule(task.ID, &nextRun, nil, activeDetail.CascadeID, syncedStatus)
-			s.notifyUpdated()
-		} else {
-			_ = db.UpdateHostingTaskSchedule(task.ID, nil, nil, activeDetail.CascadeID, syncedStatus)
-			s.notifyUpdatedWith(map[string]any{
-				"skipTaskId":  task.ID,
-				"skipMessage": msg,
-				"skipStatus":  syncedStatus,
-			})
-		}
+	// 按任务级并发策略检查冲突：默认 self 仅防本任务自身重入，工作区其他手动会话不阻塞。
+	if blocker, busyErr := s.findConcurrencyBlocker(ctx, task); busyErr == nil && blocker != nil {
+		s.handleConcurrencySkip(&task, triggerSource, now, nextRun, blocker)
 		return
 	}
 
