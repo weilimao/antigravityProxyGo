@@ -78,6 +78,7 @@ func TestAICodeGuard_GuestBlocksTelemetryAndUserSettings(t *testing.T) {
 		"/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/ReportEnvironmentSidecars",
 		"/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/ReportAgentRemoteSessionPresence",
 		"/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SetCliSettings",
+		"/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/UpdatePortableUserSettings",
 	} {
 		reqV241 := httptest.NewRequest("POST", "https://aicode.googleapis.com"+grpcPath, bytes.NewReader([]byte{0, 0, 0, 0, 0}))
 		reqV241.Header.Set("Content-Type", "application/grpc")
@@ -165,8 +166,8 @@ func TestAICodeGuard_GuestBlocksTelemetryAndUserSettings(t *testing.T) {
 func TestAICodeGuard_RotatesTrackingHeadersOnFailover(t *testing.T) {
 	var mu sync.Mutex
 	type seenReq struct {
-		auth, reqID, promptID, trajID, track string
-		hasTrack                             bool
+		auth, reqID, promptID, trajID, convID, remoteSessID, track string
+		hasTrack, hasRemoteSess                                    bool
 	}
 	var seen []seenReq
 
@@ -174,13 +175,17 @@ func TestAICodeGuard_RotatesTrackingHeadersOnFailover(t *testing.T) {
 		mu.Lock()
 		idx := len(seen)
 		trackVal, hasTrack := getHeaderCaseInsensitive(req.Header, "X-Aicode-Account-Track")
+		remoteSessVal, hasRemoteSess := getHeaderCaseInsensitive(req.Header, "X-Aicode-Remote-Control-Session-Id")
 		seen = append(seen, seenReq{
-			auth:     req.Header.Get("Authorization"),
-			reqID:    req.Header.Get("X-Aicode-Request-Id"),
-			promptID: req.Header.Get("X-Aicode-Prompt-Id"),
-			trajID:   req.Header.Get("X-Aicode-Trajectory-Id"),
-			track:    trackVal,
-			hasTrack: hasTrack,
+			auth:          req.Header.Get("Authorization"),
+			reqID:         req.Header.Get("X-Aicode-Request-Id"),
+			promptID:      req.Header.Get("X-Aicode-Prompt-Id"),
+			trajID:        req.Header.Get("X-Aicode-Trajectory-Id"),
+			convID:        req.Header.Get("X-Aicode-Conversation-Id"),
+			remoteSessID:  remoteSessVal,
+			track:         trackVal,
+			hasTrack:      hasTrack,
+			hasRemoteSess: hasRemoteSess,
 		})
 		mu.Unlock()
 
@@ -208,6 +213,8 @@ func TestAICodeGuard_RotatesTrackingHeadersOnFailover(t *testing.T) {
 	req.Header.Set("X-Aicode-Request-Id", "orig-req-id")
 	req.Header.Set("X-Aicode-Prompt-Id", "orig-prompt-id")
 	req.Header.Set("X-Aicode-Trajectory-Id", "orig-traj-id")
+	req.Header.Set("X-Aicode-Conversation-Id", "orig-conv-id")
+	req.Header.Set("X-Aicode-Remote-Control-Session-Id", "orig-remote-sess-id")
 	req.Header.Set("X-Aicode-Account-Track", "consumer")
 
 	rec := httptest.NewRecorder()
@@ -227,51 +234,77 @@ func TestAICodeGuard_RotatesTrackingHeadersOnFailover(t *testing.T) {
 	if !seen[0].hasTrack || seen[0].track != "consumer" {
 		t.Fatalf("expected attempt 0 to preserve consumer track header, got has=%v track=%q", seen[0].hasTrack, seen[0].track)
 	}
+	if !seen[0].hasRemoteSess || seen[0].remoteSessID != "orig-remote-sess-id" {
+		t.Fatalf("expected attempt 0 to preserve remote control session header, got has=%v val=%q", seen[0].hasRemoteSess, seen[0].remoteSessID)
+	}
+	if seen[0].convID != "orig-conv-id" {
+		t.Fatalf("expected attempt 0 to preserve X-Aicode-Conversation-Id, got %q", seen[0].convID)
+	}
 	if seen[1].hasTrack {
 		t.Fatalf("expected X-Aicode-Account-Track stripped on failover retry, got %q", seen[1].track)
 	}
-	if seen[1].reqID == "orig-req-id" || seen[1].promptID == "orig-prompt-id" || seen[1].trajID == "orig-traj-id" {
+	if seen[1].hasRemoteSess {
+		t.Fatalf("expected X-Aicode-Remote-Control-Session-Id stripped on failover retry, got %q", seen[1].remoteSessID)
+	}
+	if seen[1].reqID == "orig-req-id" || seen[1].promptID == "orig-prompt-id" || seen[1].trajID == "orig-traj-id" || seen[1].convID == "orig-conv-id" {
 		t.Fatalf("expected X-Aicode-* headers rotated on retry, got %+v", seen[1])
 	}
 }
 
 func TestAICodeGuard_AccountTrackSanitization(t *testing.T) {
-	// 1. 首轮已登录态携带非 consumer 轨道（如 business）经消费池转发 -> 必须剥离
+	// 1. 首轮已登录态携带非 consumer 轨道（如 business）经消费池转发 -> 必须剥离，同时保留会话与远程会话头
 	h1 := http.Header{
-		"X-Aicode-Account-Track": []string{"business"},
-		"X-Aicode-Request-Id":    []string{"keep-req-id"},
+		"X-Aicode-Account-Track":             []string{"business"},
+		"X-Aicode-Request-Id":                []string{"keep-req-id"},
+		"X-Aicode-Conversation-Id":           []string{"keep-conv-id"},
+		"X-Aicode-Remote-Control-Session-Id": []string{"keep-remote-sess-id"},
 	}
 	rotateAICodeTracingHeaders(h1, 0, true, true)
 	if _, exists := getHeaderCaseInsensitive(h1, "X-Aicode-Account-Track"); exists {
 		t.Fatalf("expected non-consumer track stripped on attempt 0, got %v", h1)
 	}
-	if h1.Get("X-Aicode-Request-Id") != "keep-req-id" {
-		t.Fatalf("expected X-Aicode-Request-Id preserved on attempt 0 logged-in, got %q", h1.Get("X-Aicode-Request-Id"))
+	if h1.Get("X-Aicode-Request-Id") != "keep-req-id" || h1.Get("X-Aicode-Conversation-Id") != "keep-conv-id" || h1.Get("X-Aicode-Remote-Control-Session-Id") != "keep-remote-sess-id" {
+		t.Fatalf("expected tracing/remote session headers preserved on attempt 0 logged-in, got %v", h1)
 	}
 
-	// 2. 免登代发 (!isGoogleAuth) 且原始头部为非规范小写 key -> 必须剥离轨道头并干净轮换 UUID 头
+	// 2. 免登代发 (!isGoogleAuth) 且原始头部为非规范小写 key -> 必须剥离轨道与远程控制会话头，并干净轮换 UUID 头
 	h2 := http.Header{
-		"x-aicode-account-track": []string{"consumer"},
-		"x-aicode-request-id":    []string{"guest-req-id"},
+		"x-aicode-account-track":             []string{"consumer"},
+		"x-aicode-request-id":                []string{"guest-req-id"},
+		"x-aicode-conversation-id":           []string{"guest-conv-id"},
+		"x-aicode-remote-control-session-id": []string{"guest-remote-sess-id"},
 	}
 	rotateAICodeTracingHeaders(h2, 0, true, false)
 	if _, exists := getHeaderCaseInsensitive(h2, "X-Aicode-Account-Track"); exists {
 		t.Fatalf("expected X-Aicode-Account-Track stripped in guest pool mode, got %v", h2)
 	}
+	if _, exists := getHeaderCaseInsensitive(h2, "X-Aicode-Remote-Control-Session-Id"); exists {
+		t.Fatalf("expected X-Aicode-Remote-Control-Session-Id stripped in guest pool mode, got %v", h2)
+	}
 	if _, hasLower := h2["x-aicode-request-id"]; hasLower {
 		t.Fatalf("expected lowercase x-aicode-request-id replaced cleanly, got %v", h2)
+	}
+	if _, hasLower := h2["x-aicode-conversation-id"]; hasLower {
+		t.Fatalf("expected lowercase x-aicode-conversation-id replaced cleanly, got %v", h2)
 	}
 	if got := h2.Get("X-Aicode-Request-Id"); got == "" || got == "guest-req-id" {
 		t.Fatalf("expected X-Aicode-Request-Id rotated in guest mode, got %q", got)
 	}
+	if got := h2.Get("X-Aicode-Conversation-Id"); got == "" || got == "guest-conv-id" {
+		t.Fatalf("expected X-Aicode-Conversation-Id rotated in guest mode, got %q", got)
+	}
 
 	// 3. 直连模式 (hasPoolAccount=false) -> 零干预，原样保留
 	h3 := http.Header{
-		"X-Aicode-Account-Track": []string{"business"},
+		"X-Aicode-Account-Track":             []string{"business"},
+		"X-Aicode-Remote-Control-Session-Id": []string{"direct-remote-sess-id"},
 	}
 	rotateAICodeTracingHeaders(h3, 0, false, true)
 	if got := h3.Get("X-Aicode-Account-Track"); got != "business" {
 		t.Fatalf("expected direct mode to preserve X-Aicode-Account-Track, got %q", got)
+	}
+	if got := h3.Get("X-Aicode-Remote-Control-Session-Id"); got != "direct-remote-sess-id" {
+		t.Fatalf("expected direct mode to preserve X-Aicode-Remote-Control-Session-Id, got %q", got)
 	}
 }
 

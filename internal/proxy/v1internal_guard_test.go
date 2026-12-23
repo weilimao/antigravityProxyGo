@@ -66,12 +66,19 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 		}
 	}
 
-	// 免登录占位态下 v1internal 用户设置写入及 BattleMode 外围触发应被本地静默拦截，防止占位 Token 泄漏
+	// 免登录占位态下 v1internal 用户设置写入及 BattleMode/Mesh/WebPush 外围触发应被本地静默拦截，防止占位 Token 泄漏
 	for _, guestWritePath := range []string{
 		"/v1internal:setUserAccountSettings",
 		"/v1internal:setUserSettings",
+		"/v1internal:updatePortableUserSettings",
 		"/v1internal:battleModeAutoTrigger",
 		"/v1internal:battleModeOverrides",
+		"/v1internal:writeTrajectoryAcls",
+		"/v1internal:registerWebPush",
+		"/v1internal:initiateMeshSession",
+		"/v1internal:connectInstanceV2",
+		"/v1internal:updateInstance",
+		"/v1internal:deleteInstance",
 	} {
 		reqGuest := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+guestWritePath, bytes.NewBufferString(`{}`))
 		reqGuest.Header.Set("Content-Type", "application/json")
@@ -194,5 +201,18 @@ func TestV1InternalGuard_DirectModePassThroughTelemetry(t *testing.T) {
 	}
 	if hits := atomic.LoadInt32(&upstreamHits); hits != 1 {
 		t.Fatalf("expected 1 upstream hit in direct mode, got %d", hits)
+	}
+
+	// 已登录直连态（无号池）对 v1internal 外围写入（如 updatePortableUserSettings）保持原样透传
+	reqSettings := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com/v1internal:updatePortableUserSettings", bytes.NewBufferString(`{}`))
+	reqSettings.Header.Set("Content-Type", "application/json")
+	reqSettings.Header.Set("Authorization", "Bearer ya29.direct-user")
+	recSettings := httptest.NewRecorder()
+	h.ServeHTTP(recSettings, reqSettings)
+	if recSettings.Code != http.StatusOK || strings.TrimSpace(recSettings.Body.String()) != `{"recorded":true}` {
+		t.Fatalf("expected direct logged-in passthrough 200 for updatePortableUserSettings, got %d %q", recSettings.Code, recSettings.Body.String())
+	}
+	if hits := atomic.LoadInt32(&upstreamHits); hits != 2 {
+		t.Fatalf("expected 2 upstream hits in direct mode, got %d", hits)
 	}
 }

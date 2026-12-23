@@ -69,7 +69,7 @@ func (h *ProxyHandler) handleV1InternalPeripheralGuard(w http.ResponseWriter, ta
 		return true
 	}
 
-	// v2.37.0 新增 /v1internal:claimBankedQuotaReset、v2.41.1 用户设置写入及 v2.42.0 BattleMode 外围请求：
+	// v2.37.0 新增 /v1internal:claimBankedQuotaReset、v2.41.1 用户设置写入及 v2.42.0~v2.43.0 外围状态/配置写入请求：
 	// 免登录态本地静默消化，防止无效占位 Token 直穿 Google 上游；
 	// 已登录原生账号态保持直连透传，不经号池切号误操作其它账号。
 	if !isGoogleAuth {
@@ -80,7 +80,14 @@ func (h *ProxyHandler) handleV1InternalPeripheralGuard(w http.ResponseWriter, ta
 			strings.Contains(p, "setuseraccountsettings") ||
 			strings.Contains(p, "setusersettings") ||
 			strings.Contains(p, "updateusersettings") ||
-			strings.Contains(p, "setcodeassistglobalusersetting") {
+			strings.Contains(p, "updateportableusersettings") ||
+			strings.Contains(p, "setcodeassistglobalusersetting") ||
+			strings.Contains(p, "writetrajectoryacls") ||
+			strings.Contains(p, "registerwebpush") ||
+			strings.Contains(p, "initiatemeshsession") ||
+			strings.Contains(p, "connectinstance") ||
+			strings.Contains(p, "updateinstance") ||
+			strings.Contains(p, "deleteinstance") {
 			if h != nil && h.logFn != nil {
 				h.logFn(fmt.Sprintf("🛡️ [防关联拦截] 本地拦截免登录客户端外围写入请求 (%s)", targetPath))
 			}

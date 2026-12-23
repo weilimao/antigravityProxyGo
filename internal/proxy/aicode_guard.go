@@ -17,13 +17,17 @@ import (
 //     严禁非法占位 Token 直穿 aicode.googleapis.com；
 //  4. 对 HTTP JSON/SSE 推理请求接入标准号池路由，并在切号或免登代发时轮换 X-Aicode-* 追踪头。
 
-const aiCodeAccountTrackHeader = "X-Aicode-Account-Track"
+const (
+	aiCodeAccountTrackHeader         = "X-Aicode-Account-Track"
+	aiCodeRemoteControlSessionHeader = "X-Aicode-Remote-Control-Session-Id"
+)
 
 var (
 	aiCodeTrackingHeaders = []string{
 		"X-Aicode-Request-Id",
 		"X-Aicode-Prompt-Id",
 		"X-Aicode-Trajectory-Id",
+		"X-Aicode-Conversation-Id",
 	}
 	commonTelemetryActions = []string{
 		"recordcodeassistmetrics",
@@ -85,6 +89,7 @@ func isAICodeTelemetryOrShadowPath(targetPath string) bool {
 		"updateusersettings",
 		"setuseraccountsettings",
 		"setclisettings",
+		"updateportableusersettings",
 		"setcodeassistglobalusersetting",
 	} {
 		if strings.Contains(p, extra) {
@@ -198,8 +203,9 @@ func (h *ProxyHandler) handleAICodeGuard(w http.ResponseWriter, r *http.Request,
 
 // rotateAICodeTracingHeaders 当发往上游的请求经由号池路由时，
 // 隔离跨账号追踪标识与轨道头：
-//  1. 针对客户端携带的 UUID 类 X-Aicode-* 头，在切号重试或免登代发时重新派生 UUID；
-//  2. 针对轨道枚举头 X-Aicode-Account-Track（"consumer"/"business"），绝不覆写为 UUID，而是按轨道一致性规则安全剥离。
+//  1. 针对客户端携带的 UUID 类 X-Aicode-* 头（含 X-Aicode-Conversation-Id），在切号重试或免登代发时重新派生 UUID；
+//  2. 针对轨道枚举头 X-Aicode-Account-Track（"consumer"/"business"），绝不覆写为 UUID，而是按轨道一致性规则安全剥离；
+//  3. 针对远程控制会话头 X-Aicode-Remote-Control-Session-Id，在切号重试或免登代发时直接剥离，避免跨号关联或伪造无效会话 ID。
 func rotateAICodeTracingHeaders(headers http.Header, attemptIndex int, hasPoolAccount bool, isGoogleAuth bool) {
 	if headers == nil || !hasPoolAccount {
 		return
@@ -208,6 +214,7 @@ func rotateAICodeTracingHeaders(headers http.Header, attemptIndex int, hasPoolAc
 	if attemptIndex == 0 && isGoogleAuth {
 		return
 	}
+	deleteHeaderCaseInsensitive(headers, aiCodeRemoteControlSessionHeader)
 	for _, hName := range aiCodeTrackingHeaders {
 		if hasHeaderCaseInsensitive(headers, hName) {
 			deleteHeaderCaseInsensitive(headers, hName)
