@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"antigravity-proxy/internal/benchmark"
 	"antigravity-proxy/internal/db"
 	"antigravity-proxy/internal/settings"
 )
@@ -12,10 +13,13 @@ import (
 type BenchmarkScheduler interface {
 	RunNow()
 	RunModelNow(model string)
+	RunModelsNow(models []string)
 	IsRunning() bool
 	LastRun() time.Time
 	PendingModels() []string
 	ResetLastRun()
+	TouchLastRunIfZero()
+	EmitResults()
 }
 
 // handleAdminBenchmarkGet 供 Web 平台读取 18444 中继服务端当前生效的测速配置与结果
@@ -74,24 +78,41 @@ func (h *APIHandler) handleAdminBenchmarkSetConfig(w http.ResponseWriter, r *htt
 		return
 	}
 
+	oldCfg := h.settingsMgr.GetBenchmarkConfig()
 	if err := h.settingsMgr.SetBenchmarkConfig(req); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 		return
 	}
 
-	if h.benchmarkScheduler != nil {
-		h.benchmarkScheduler.ResetLastRun()
+	cfg := h.settingsMgr.GetBenchmarkConfig()
+	addedModels := benchmark.DiffAddedModels(oldCfg.Models, cfg.Models)
+	h.log("✅ [测速] 管理员更新测速配置: %d 个模型(新增 %d 个)", len(cfg.Models), len(addedModels))
+
+	_ = db.PruneBenchmarkResults(cfg.Models)
+
+	if len(cfg.Models) == 0 {
+		_ = db.ClearBenchmarkResults()
+		if h.benchmarkScheduler != nil {
+			h.benchmarkScheduler.ResetLastRun()
+			h.benchmarkScheduler.EmitResults()
+		}
+	} else if h.benchmarkScheduler != nil {
+		h.benchmarkScheduler.TouchLastRunIfZero()
+		if len(addedModels) > 0 {
+			h.benchmarkScheduler.RunModelsNow(addedModels)
+		} else {
+			h.benchmarkScheduler.EmitResults()
+		}
 	}
 
-	cfg := h.settingsMgr.GetBenchmarkConfig()
-	h.log("✅ [测速] 管理员更新测速配置: %d 个模型", len(cfg.Models))
-	
-	_ = db.PruneBenchmarkResults(cfg.Models)
-	
-	if len(cfg.Models) > 0 && h.benchmarkScheduler != nil {
-		go h.benchmarkScheduler.RunNow()
-	} else if len(cfg.Models) == 0 {
-		_ = db.ClearBenchmarkResults()
+	results, _ := db.ListBenchmarkResults()
+	lastRun := time.Time{}
+	running := false
+	pendingModels := []string{}
+	if h.benchmarkScheduler != nil {
+		lastRun = h.benchmarkScheduler.LastRun()
+		running = h.benchmarkScheduler.IsRunning()
+		pendingModels = h.benchmarkScheduler.PendingModels()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -103,6 +124,11 @@ func (h *APIHandler) handleAdminBenchmarkSetConfig(w http.ResponseWriter, r *htt
 			"prompt":          cfg.Prompt,
 			"timeoutMs":       cfg.TimeoutMs,
 		},
+		"addedModels":   addedModels,
+		"results":       results,
+		"pendingModels": pendingModels,
+		"lastRun":       lastRun.Format(time.RFC3339),
+		"running":       running,
 	})
 }
 
@@ -118,7 +144,7 @@ func (h *APIHandler) handleAdminBenchmarkRun(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	go h.benchmarkScheduler.RunNow()
+	h.benchmarkScheduler.RunNow()
 	h.log("⚡ [测速] Web管理端手动触发一轮模型测速")
 	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
 }
@@ -143,7 +169,7 @@ func (h *APIHandler) handleAdminBenchmarkRunModel(w http.ResponseWriter, r *http
 		return
 	}
 
-	go h.benchmarkScheduler.RunModelNow(req.Model)
+	h.benchmarkScheduler.RunModelNow(req.Model)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
 }
 

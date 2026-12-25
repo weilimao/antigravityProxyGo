@@ -1,5 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { build } from 'esbuild';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+async function loadBenchmarkStateModule() {
+    const tmp = mkdtempSync(path.join(tmpdir(), 'bench-state-test-'));
+    const outfile = path.join(tmp, 'dashboardBenchmarkState.mjs');
+    try {
+        await build({
+            entryPoints: [path.join(__dirname, 'dashboardBenchmarkState.ts')],
+            bundle: true,
+            format: 'esm',
+            platform: 'node',
+            outfile,
+            logLevel: 'silent',
+        });
+        const mod = await import(pathToFileURL(outfile).href);
+        return { mod, cleanup: () => rmSync(tmp, { recursive: true, force: true }) };
+    } catch (err) {
+        rmSync(tmp, { recursive: true, force: true });
+        throw err;
+    }
+}
 
 // 与 dashboardBenchmark.ts 完全对齐的纯函数逻辑测试
 function parseBenchmarkStatusCode(r) {
@@ -144,4 +171,99 @@ test('Case 8: 成功态正常渲染首帧与耗时 (不展示错误 Badge)', () 
     assert.equal(metric.ttftShown, '598ms');
     assert.equal(metric.totalShown, '70ms');
     assert.equal(metric.badgeLabel, '');
+});
+
+test('Case 9: 保存新增模型后仅将新增模型置为 pendingModels，旧模型保留结果且不转圈', async (t) => {
+    const { mod, cleanup } = await loadBenchmarkStateModule();
+    t.after(cleanup);
+
+    const oldData = {
+        config: {
+            enabled: true,
+            models: ['old-fast', 'old-504'],
+            intervalMinutes: 10,
+            prompt: 'Hi',
+            timeoutMs: 300000,
+        },
+        results: [
+            { model: 'old-fast', ttftMs: 1200, totalMs: 320, status: 'ok', statusCode: 200 },
+            { model: 'old-504', ttftMs: 0, totalMs: 0, status: 'error', statusCode: 504 },
+        ],
+        pendingModels: [],
+        lastRun: '2026-12-25T17:18:15+08:00',
+        running: false,
+    };
+
+    const payload = {
+        enabled: true,
+        models: ['old-fast', 'old-504', 'new-glm'],
+        intervalMinutes: 10,
+        prompt: 'Hi',
+        timeoutMs: 300000,
+    };
+
+    const res = {
+        success: true,
+        config: payload,
+        addedModels: ['new-glm'],
+        results: oldData.results,
+        pendingModels: ['new-glm'],
+        lastRun: '2026-12-25T17:18:15+08:00',
+        running: false,
+    };
+
+    const next = mod.buildSaveOptimisticState(oldData, payload, res);
+    assert.deepEqual(next.pendingModels, ['new-glm']);
+    assert.equal(next.running, false);
+    assert.equal(next.lastRun, '2026-12-25T17:18:15+08:00');
+    assert.equal(next.results.length, 2);
+
+    const pendingSet = new Set(next.pendingModels);
+    const retestingSet = new Set();
+    assert.equal(mod.isModelCurrentlyTesting('new-glm', 'pending', pendingSet, retestingSet, next.running), true);
+    assert.equal(mod.isModelCurrentlyTesting('old-fast', 'ok', pendingSet, retestingSet, next.running), false);
+    assert.equal(mod.isModelCurrentlyTesting('old-504', 'error', pendingSet, retestingSet, next.running), false);
+});
+
+test('Case 10: 仅删除旧模型或修改参数（无新增模型）时不进入测速态且立即裁剪旧结果', async (t) => {
+    const { mod, cleanup } = await loadBenchmarkStateModule();
+    t.after(cleanup);
+
+    const oldData = {
+        config: { enabled: true, models: ['m1', 'm2'], intervalMinutes: 10, prompt: 'Hi', timeoutMs: 300000 },
+        results: [
+            { model: 'm1', ttftMs: 500, totalMs: 200, status: 'ok', statusCode: 200 },
+            { model: 'm2', ttftMs: 800, totalMs: 300, status: 'ok', statusCode: 200 },
+        ],
+        pendingModels: [],
+        lastRun: '2026-12-25T17:18:15+08:00',
+        running: false,
+    };
+
+    const payload = { enabled: true, models: ['m1'], intervalMinutes: 15, prompt: 'Hi', timeoutMs: 60000 };
+    const next = mod.buildSaveOptimisticState(oldData, payload, { success: true, config: payload });
+    assert.deepEqual(next.pendingModels, []);
+    assert.equal(next.running, false);
+    assert.deepEqual(next.results.map((r) => r.model), ['m1']);
+});
+
+test('Case 11: 清空全部模型保存后立即回到空态，且单模型重测与增量测速并存互不干扰', async (t) => {
+    const { mod, cleanup } = await loadBenchmarkStateModule();
+    t.after(cleanup);
+
+    const cleared = mod.buildSaveOptimisticState(
+        { config: { models: ['m1'] }, results: [{ model: 'm1' }], pendingModels: ['m1'], running: true },
+        { enabled: true, models: [], intervalMinutes: 10, prompt: 'Hi', timeoutMs: 30000 },
+        { success: true, config: { models: [] }, lastRun: '' }
+    );
+    assert.deepEqual(cleared.results, []);
+    assert.deepEqual(cleared.pendingModels, []);
+    assert.equal(cleared.running, false);
+
+    // 增量测 new-a 时，用户点击重测 old-b 两者都应处于测速中，未点的 old-c 不转圈
+    const pendingSet = new Set(['new-a']);
+    const retestingSet = new Set(['old-b']);
+    assert.equal(mod.isModelCurrentlyTesting('new-a', 'pending', pendingSet, retestingSet, false), true);
+    assert.equal(mod.isModelCurrentlyTesting('old-b', 'ok', pendingSet, retestingSet, false), true);
+    assert.equal(mod.isModelCurrentlyTesting('old-c', 'ok', pendingSet, retestingSet, false), false);
 });
