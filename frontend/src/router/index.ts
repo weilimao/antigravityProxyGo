@@ -6,6 +6,7 @@ import Packets from '../views/Packets.vue';
 import Settings from '../views/Settings.vue';
 import UsageDetails from '../views/UsageDetails.vue';
 import Hosting from '../views/Hosting.vue';
+import Conversations from '../views/Conversations.vue';
 
 const router = createRouter({
   history: createWebHashHistory(),
@@ -43,6 +44,11 @@ const router = createRouter({
       path: '/hosting',
       name: 'hosting',
       component: Hosting
+    },
+    {
+      path: '/conversations',
+      name: 'conversations',
+      component: Conversations
     },
     {
       path: '/settings',

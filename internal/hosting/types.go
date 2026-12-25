@@ -33,6 +33,13 @@ type WorkspaceProject struct {
 	LastModified string `json:"lastModified,omitempty"`
 }
 
+// RegisteredProject 表示 Antigravity LanguageServer 中登记的原生项目及其关联目录 URI。
+type RegisteredProject struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	FolderURIs []string `json:"folderUris"`
+}
+
 // ModelOption 表示 Antigravity 桌面端当前可用模型选项。
 type ModelOption struct {
 	Label   string `json:"label"`

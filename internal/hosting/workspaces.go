@@ -324,6 +324,29 @@ func (c *HubClient) listAntigravityProjects(ctx context.Context, inst *HubInstan
 	return projects, nil
 }
 
+// ListRegisteredProjects 查询 Antigravity LanguageServer 中已登记的全部原生项目清单（保留虚拟项目与目录已删除的历史项目）。
+func (c *HubClient) ListRegisteredProjects(ctx context.Context) ([]RegisteredProject, error) {
+	inst, err := c.DiscoverHub(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rawProjects, err := c.listAntigravityProjects(ctx, inst)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RegisteredProject, 0, len(rawProjects))
+	for _, p := range rawProjects {
+		uris := make([]string, len(p.FolderURIs))
+		copy(uris, p.FolderURIs)
+		out = append(out, RegisteredProject{
+			ID:         p.ID,
+			Name:       p.Name,
+			FolderURIs: uris,
+		})
+	}
+	return out, nil
+}
+
 // resolveProjectForWorkspace 根据工作区路径匹配 Antigravity Project ID 与其登记的原生 folderUri。
 func (c *HubClient) resolveProjectForWorkspace(ctx context.Context, inst *HubInstance, workspaceURI string) (projectID string, projectFolderURI string) {
 	_, targetPath := NormalizeWorkspaceURIAndPath(workspaceURI)

@@ -14,6 +14,7 @@ import (
 	"antigravity-proxy/internal/antigravitybg"
 	"antigravity-proxy/internal/autotrigger"
 	"antigravity-proxy/internal/benchmark"
+	"antigravity-proxy/internal/conversations"
 	"antigravity-proxy/internal/corelog"
 	"antigravity-proxy/internal/dialogs"
 	"antigravity-proxy/internal/eventsgate"
@@ -81,6 +82,7 @@ type App struct {
 	hostingScheduler   *hosting.Scheduler
 	hostingMCP         *hostingmcp.Server
 	hostingMCPMu       sync.Mutex
+	conversationsSvc   *conversations.Service
 	pendingLogs        []string
 	pendingLogsMu        sync.Mutex
 

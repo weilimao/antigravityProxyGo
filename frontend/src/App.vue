@@ -48,6 +48,10 @@
                     <span class="nav-link-en hidden lg:block text-[9px] font-bold tracking-wider">IDLE HOSTING</span>
                     <span class="nav-link-zh text-[13px] font-medium" data-i18n="navHosting">悠闲托管</span>
                 </router-link>
+                <router-link to="/conversations" active-class="text-primary dark:text-primary-fixed-dim border-primary" class="text-outline hover:text-primary transition-colors pb-0.5 flex flex-col items-center whitespace-nowrap border-b-2 border-transparent">
+                    <span class="nav-link-en hidden lg:block text-[9px] font-bold tracking-wider">CONVERSATIONS</span>
+                    <span class="nav-link-zh text-[13px] font-medium" data-i18n="navConversations">会话管理</span>
+                </router-link>
                 <router-link to="/settings" active-class="text-primary dark:text-primary-fixed-dim border-primary" class="text-outline hover:text-primary transition-colors pb-0.5 flex flex-col items-center whitespace-nowrap border-b-2 border-transparent">
                     <span class="nav-link-en hidden lg:block text-[9px] font-bold tracking-wider">SETTINGS</span>
                     <span class="nav-link-zh text-[13px] font-medium" data-i18n="navSettings">设置</span>
@@ -85,6 +89,10 @@
                     <router-link to="/hosting" @click="isDropdownOpen = false" active-class="text-primary dark:text-primary-fixed-dim bg-primary/5 font-semibold" class="flex items-center px-4 py-2.5 text-[13px] text-outline hover:text-primary hover:bg-primary/5 transition-colors">
                         <span class="material-symbols-outlined text-[18px] mr-2">coffee</span>
                         <span class="nav-link-zh" data-i18n="navHosting">悠闲托管</span>
+                    </router-link>
+                    <router-link to="/conversations" @click="isDropdownOpen = false" active-class="text-primary dark:text-primary-fixed-dim bg-primary/5 font-semibold" class="flex items-center px-4 py-2.5 text-[13px] text-outline hover:text-primary hover:bg-primary/5 transition-colors">
+                        <span class="material-symbols-outlined text-[18px] mr-2">forum</span>
+                        <span class="nav-link-zh" data-i18n="navConversations">会话管理</span>
                     </router-link>
                     <router-link to="/settings" @click="isDropdownOpen = false" active-class="text-primary dark:text-primary-fixed-dim bg-primary/5 font-semibold" class="flex items-center px-4 py-2.5 text-[13px] text-outline hover:text-primary hover:bg-primary/5 transition-colors">
                         <span class="material-symbols-outlined text-[18px] mr-2">settings</span>
@@ -151,6 +159,7 @@
       <OTP v-if="visited.otp" v-show="$route.path === '/otp'" />
       <Packets v-if="visited.packets" v-show="$route.path === '/packets'" />
       <Hosting v-if="visited.hosting" v-show="$route.path === '/hosting'" />
+      <Conversations v-if="visited.conversations" v-show="$route.path === '/conversations'" :lang="currentLang" />
       <Settings v-if="visited.settings" v-show="$route.path === '/settings'" />
     </main>
 
@@ -194,6 +203,7 @@
     <PoolErrorRetryModal />
     <IdleCompactModal />
     <AccountModelsModal />
+    <BankedResetModal />
   </div>
 </template>
 
@@ -207,6 +217,7 @@ import UsageDetails from './views/UsageDetails.vue';
 import OTP from './views/OTP.vue';
 import Packets from './views/Packets.vue';
 import Hosting from './views/Hosting.vue';
+import Conversations from './views/Conversations.vue';
 import Settings from './views/Settings.vue';
 import DetailsModal from './components/modals/DetailsModal.vue';
 import PricingModal from './components/modals/PricingModal.vue';
@@ -235,8 +246,10 @@ import OpenCodeAccountModal from './components/modals/OpenCodeAccountModal.vue';
 import PoolErrorRetryModal from './components/modals/PoolErrorRetryModal.vue';
 import IdleCompactModal from './components/modals/IdleCompactModal.vue';
 import AccountModelsModal from './components/modals/AccountModelsModal.vue';
+import BankedResetModal from './components/modals/BankedResetModal.vue';
 import { initPoolErrorRetryEvents } from './ui/poolErrorRetryModal';
 import { initIdleCompactEvents } from './ui/idleCompactModal';
+import { initBankedResetModalEvents } from './ui/bankedResetModal';
 import { initRemoteEvents } from './ui/remoteController';
 import { setLanguage, switchView, initDashboardEvents, initModelRangeFilter } from './ui/dashboard';
 import { ipcRenderer } from './shared/ipc';
@@ -263,6 +276,7 @@ const visited = ref<Record<string, boolean>>({
   otp: false,
   packets: false,
   hosting: false,
+  conversations: false,
   settings: false,
 });
 const currentLang = ref('zh');
@@ -296,6 +310,7 @@ const i18nLabels: Record<string, Record<string, string>> = {
     navOtp: "2FA验证码",
     navPackets: "抓包分析",
     navHosting: "悠闲托管",
+    navConversations: "会话管理",
     navSettings: "设置",
     menu: "菜单"
   },
@@ -306,6 +321,7 @@ const i18nLabels: Record<string, Record<string, string>> = {
     navOtp: "2FA Auth",
     navPackets: "Packets",
     navHosting: "Idle Hosting",
+    navConversations: "Conversations",
     navSettings: "Settings",
     menu: "Menu"
   }
@@ -322,6 +338,7 @@ const currentActiveLabel = computed(() => {
   if (path === '/otp') return dict.navOtp;
   if (path === '/packets') return dict.navPackets;
   if (path === '/hosting') return dict.navHosting;
+  if (path === '/conversations') return dict.navConversations;
   if (path === '/settings') return dict.navSettings;
   return dict.menu;
 });
@@ -431,6 +448,7 @@ onMounted(() => {
     initAccountsGlobalEvents();
     initPoolErrorRetryEvents();
     initIdleCompactEvents();
+    initBankedResetModalEvents();
     initRepatchEvents();
     
     // Page-specific inits are now called from each page's onMounted hook

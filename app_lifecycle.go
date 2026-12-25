@@ -5,6 +5,7 @@ import (
 	"antigravity-proxy/internal/antigravitybg"
 	"antigravity-proxy/internal/autotrigger"
 	"antigravity-proxy/internal/benchmark"
+	"antigravity-proxy/internal/conversations"
 	"antigravity-proxy/internal/db"
 	"antigravity-proxy/internal/diagserver"
 	"antigravity-proxy/internal/dialogs"
@@ -509,6 +510,10 @@ func (a *App) startup(ctx context.Context) {
 
 	// 初始化「悠闲托管」Antigravity 桌面端定时派发调度器（放在 eventsGate 构造之后以便派发更新事件）
 	a.hostingClient = hosting.NewHubClient()
+	a.conversationsSvc = conversations.NewService(
+		a.hostingClient,
+		conversations.WithTaskRefProvider(buildHostingTaskRefMap),
+	)
 	a.hostingScheduler = hosting.NewScheduler(a.hostingClient, a.AddLog, a.emitEvent)
 	a.hostingScheduler.Start()
 	a.startOrReloadHostingMCP()
