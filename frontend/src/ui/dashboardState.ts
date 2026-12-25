@@ -24,6 +24,7 @@ export interface DashboardState {
     customStartDate: number | null;
     customEndDate: number | null;
     quotaCache: { [accountId: string]: any[] };
+    bankedResetsCache: { [accountId: string]: any[] };
     quotaLoadingState: { [accountId: string]: 'loading' | 'success' | 'error' };
     nvidiaQuotaError: { [accountId: string]: string };
     accountValidationUrls: { [accountId: string]: string };
@@ -121,6 +122,7 @@ const state: DashboardState = {
     customStartDate: null,
     customEndDate: null,
     quotaCache: {},
+    bankedResetsCache: {},
     quotaLoadingState: {},
     nvidiaQuotaError: {},
     accountValidationUrls: {},

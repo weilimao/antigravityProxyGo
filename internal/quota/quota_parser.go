@@ -8,6 +8,28 @@ import (
 	"antigravity-proxy/internal/account"
 )
 
+// QuotaBucketRaw 代表 retrieveUserQuotaSummary 返回的单个配额桶原始结构
+type QuotaBucketRaw struct {
+	BucketID          string  `json:"bucketId"`
+	DisplayName       string  `json:"displayName"`
+	RemainingFraction float64 `json:"remainingFraction"`
+	ResetTime         string  `json:"resetTime"`
+}
+
+// RetrieveUserQuotaSummaryResponse 代表 retrieveUserQuotaSummary 接口的返回结构
+type RetrieveUserQuotaSummaryResponse struct {
+	Groups []struct {
+		DisplayName string           `json:"displayName"`
+		Buckets     []QuotaBucketRaw `json:"buckets"`
+	} `json:"groups"`
+	BankedResets []QuotaBankedResetRaw `json:"bankedResets"`
+	Error        *struct {
+		Code    int    `json:"code"`
+		Status  string `json:"status"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
 // ModelQuotaDetail 代表 retrieveUserQuota 返回的单模型配额信息
 type ModelQuotaDetail struct {
 	ModelID           string  `json:"modelId"`
@@ -37,6 +59,7 @@ func ParseUserQuotaSummary(resBytes []byte) []account.QuotaBucket {
 			}
 			remFraction := b.RemainingFraction
 			buckets = append(buckets, account.QuotaBucket{
+				BucketID:          b.BucketID,
 				ModelID:           name,
 				Group:             g.DisplayName,
 				RemainingFraction: remFraction,

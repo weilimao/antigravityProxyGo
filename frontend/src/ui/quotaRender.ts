@@ -183,6 +183,8 @@ export async function refreshAllAccountsQuotas() {
                 const result = await ipcRenderer.invoke('quota:fetch', acc.id);
                 if (result && !result.error) {
                     state.quotaCache[acc.id] = result.buckets;
+                    if (!state.bankedResetsCache) state.bankedResetsCache = {};
+                    state.bankedResetsCache[acc.id] = Array.isArray(result.bankedResets) ? result.bankedResets : [];
                     updateAggregateQuotaUI(); // 每刷新一个账号，就重新计算并更新一次总额度条
                 }
             } catch (err) {
@@ -216,6 +218,8 @@ export async function refreshAllAccountsQuotasSilently() {
                 const result = await ipcRenderer.invoke('quota:fetch', acc.id);
                 if (result && !result.error) {
                     state.quotaCache[acc.id] = result.buckets;
+                    if (!state.bankedResetsCache) state.bankedResetsCache = {};
+                    state.bankedResetsCache[acc.id] = Array.isArray(result.bankedResets) ? result.bankedResets : [];
                     updateAggregateQuotaUI(); // 每刷新一个账号，就重新计算并更新一次总额度条
                 }
             } catch (err) {

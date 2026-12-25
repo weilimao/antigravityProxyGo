@@ -193,6 +193,7 @@ func jwtExpClaim(token string) int64 {
 }
 
 type QuotaBucket struct {
+	BucketID          string  `json:"bucketId,omitempty"`
 	ModelID           string  `json:"modelId"`
 	Group             string  `json:"group"`
 	RemainingFraction float64 `json:"remainingFraction"`
@@ -200,12 +201,24 @@ type QuotaBucket struct {
 	ResetTime         string  `json:"resetTime"`
 }
 
+// BankedQuotaReset 代表官方 retrieveUserQuotaSummary 返回的储备重置券（Banked Resets）信息。
+type BankedQuotaReset struct {
+	ResetID          string   `json:"resetId"`
+	DisplayLabel     string   `json:"displayLabel,omitempty"`
+	ExpireTime       string   `json:"expireTime,omitempty"`
+	Claimable        bool     `json:"claimable"`
+	IneligibleReason string   `json:"ineligibleReason,omitempty"`
+	RemainingCount   int      `json:"remainingCount"`
+	BucketIDs        []string `json:"bucketIds,omitempty"`
+}
+
 type QuotaResult struct {
-	Buckets       []QuotaBucket `json:"buckets"`
-	Tier          string        `json:"tier"`
-	Credits       *float64      `json:"credits,omitempty"`
-	Error         string        `json:"error,omitempty"`
-	ValidationURL string        `json:"validationUrl,omitempty"`
+	Buckets       []QuotaBucket      `json:"buckets"`
+	BankedResets  []BankedQuotaReset `json:"bankedResets,omitempty"`
+	Tier          string             `json:"tier"`
+	Credits       *float64           `json:"credits,omitempty"`
+	Error         string             `json:"error,omitempty"`
+	ValidationURL string             `json:"validationUrl,omitempty"`
 }
 
 // AccountValidationError 表示账号触发人机验证/安全核验(VALIDATION_REQUIRED)的错误

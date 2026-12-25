@@ -209,7 +209,12 @@ func (a *App) handleAccountsInvokeIPC(channel string, args []interface{}) (strin
 		}
 		a.accountMgr.UpdateAccountValidationURL(accId, "")
 		a.accountMgr.UpdateAccountQuota(accId, res)
-		a.AddLog(fmt.Sprintf("✅ [配额刷新] 账号 %s 配额及积分刷新成功！(Tier: %s)", acc.Email, res.Tier))
+		if strings.EqualFold(strings.TrimSpace(acc.Provider), "antigravity") {
+			bankedTotal := countTotalBankedResets(res.BankedResets)
+			a.AddLog(fmt.Sprintf("✅ [配额刷新] 账号 %s 配额及积分刷新成功！(Tier: %s, 储备重置: %d 次)", acc.Email, res.Tier, bankedTotal))
+		} else {
+			a.AddLog(fmt.Sprintf("✅ [配额刷新] 账号 %s 配额及积分刷新成功！(Tier: %s)", acc.Email, res.Tier))
+		}
 		return marshalResponse(res)
 
 	case "accounts:update-2fa":

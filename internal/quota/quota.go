@@ -555,26 +555,12 @@ func (q *QuotaService) loadCodeAssist(accessToken, accountKey string, isAntigrav
 	return projectId, tier, credits, nil
 }
 
-type QuotaBucketRaw struct {
-	BucketID          string  `json:"bucketId"`
-	DisplayName       string  `json:"displayName"`
-	RemainingFraction float64 `json:"remainingFraction"`
-	ResetTime         string  `json:"resetTime"`
-}
-
-type RetrieveUserQuotaSummaryResponse struct {
-	Groups []struct {
-		DisplayName string           `json:"displayName"`
-		Buckets     []QuotaBucketRaw `json:"buckets"`
-	} `json:"groups"`
-	Error *struct {
-		Code    int    `json:"code"`
-		Status  string `json:"status"`
-		Message string `json:"message"`
-	} `json:"error"`
-}
-
 func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string, isAntigravity bool) ([]account.QuotaBucket, error) {
+	buckets, _, err := q.retrieveUserQuotaWithResets(accessToken, project, accountKey, isAntigravity)
+	return buckets, err
+}
+
+func (q *QuotaService) retrieveUserQuotaWithResets(accessToken, project, accountKey string, isAntigravity bool) ([]account.QuotaBucket, []account.BankedQuotaReset, error) {
 	headers := map[string]string{
 		"Authorization": "Bearer " + accessToken,
 	}
@@ -609,7 +595,7 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 
 	status, resBytes, err := postJson(endpointUrl, quotaBody, headers)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var errJson struct {
@@ -657,41 +643,42 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 					{ModelID: "Weekly Limit", Group: "Claude and GPT models", RemainingFraction: 0, RemainPercent: 0},
 					{ModelID: "Five Hour Limit", Group: "Claude and GPT models", RemainingFraction: 0, RemainPercent: 0},
 					{ModelID: "Gemini 4 Argon Weekly Limit", Group: "Gemini 4 Argon", RemainingFraction: 0, RemainPercent: 0},
-				}, nil
+				}, nil, nil
 			}
 			return []account.QuotaBucket{
 				{ModelID: "API Error (429 Rate Limited)", Group: "All Models", RemainingFraction: 0, RemainPercent: 0},
-			}, nil
+			}, nil, nil
 		}
 		if validationURL != "" || strings.Contains(errJson.Error.Message, "Verify your account") {
-			return nil, &account.AccountValidationError{
+			return nil, nil, &account.AccountValidationError{
 				Message:       errJson.Error.Message,
 				ValidationURL: validationURL,
 			}
 		}
-		return nil, errors.New(errJson.Error.Message)
+		return nil, nil, errors.New(errJson.Error.Message)
 	}
 
 	if status != 200 {
 		validationURL = ExtractValidationURL(resBytes)
 		if validationURL != "" {
-			return nil, &account.AccountValidationError{
+			return nil, nil, &account.AccountValidationError{
 				Message:       fmt.Sprintf("retrieveUserQuota HTTP %d: Verify your account to continue.", status),
 				ValidationURL: validationURL,
 			}
 		}
-		return nil, fmt.Errorf("retrieveUserQuota HTTP %d", status)
+		return nil, nil, fmt.Errorf("retrieveUserQuota HTTP %d", status)
 	}
 
 	var allBuckets []account.QuotaBucket
 
-	// Antigravity 渠道：先解析 retrieveUserQuotaSummary
+	// Antigravity 渠道：先解析 retrieveUserQuotaSummary（同时顺带提取 bankedResets，零额外请求）
 	if isAntigravity {
+		bankedResets := ParseBankedResets(resBytes)
 		summaryBuckets := ParseUserQuotaSummary(resBytes)
 		if len(summaryBuckets) > 0 {
 			// 若上游已直接包含 Gemini Models（历史格式或未来恢复），直接返回
 			if HasGeminiGroup(summaryBuckets) {
-				return summaryBuckets, nil
+				return summaryBuckets, bankedResets, nil
 			}
 
 			// 当前上游 Summary 仅返回 Claude and GPT models，缺少 Gemini Models。
@@ -701,11 +688,11 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 			if errDetail == nil && statusDetail == 200 {
 				merged := MergeQuotaBuckets(summaryBuckets, detailBytes)
 				if len(merged) > 0 {
-					return merged, nil
+					return merged, bankedResets, nil
 				}
 			}
 			// 若补充请求异常，回退返回已提取的 Summary 配额桶
-			return summaryBuckets, nil
+			return summaryBuckets, bankedResets, nil
 		}
 
 		// 若 Summary 解析为空，尝试通过 retrieveUserQuota 提取所有模型配额
@@ -714,7 +701,7 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 		if errDetail == nil && statusDetail == 200 {
 			merged := MergeQuotaBuckets(nil, detailBytes)
 			if len(merged) > 0 {
-				return merged, nil
+				return merged, bankedResets, nil
 			}
 		}
 	}
@@ -785,7 +772,7 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 	}
 
 	if len(allBuckets) > 0 {
-		return allBuckets, nil
+		return allBuckets, nil, nil
 	}
 
 	// Mock fallback for Antigravity channel
@@ -797,10 +784,10 @@ func (q *QuotaService) retrieveUserQuota(accessToken, project, accountKey string
 			{ModelID: "Weekly Limit", Group: "Claude and GPT models", RemainingFraction: 1.0, RemainPercent: 100},
 			{ModelID: "Five Hour Limit", Group: "Claude and GPT models", RemainingFraction: 1.0, RemainPercent: 100},
 			{ModelID: "Gemini 4 Argon Weekly Limit", Group: "Gemini 4 Argon", RemainingFraction: 1.0, RemainPercent: 100},
-		}, nil
+		}, nil, nil
 	}
 
-	return nil, nil
+	return nil, nil, nil
 }
 
 // fetchNvidiaQuota 通过真实请求上游 /v1/models 验证 NVIDIA 第三方 API Key 是否可用，
@@ -929,7 +916,7 @@ func (q *QuotaService) FetchQuota(acc *account.Account, refreshCallback func(*ac
 	}
 
 	// Step 2: retrieveUserQuota
-	buckets, err := q.retrieveUserQuota(token, project, acc.ID, isAntigravity)
+	buckets, bankedResets, err := q.retrieveUserQuotaWithResets(token, project, acc.ID, isAntigravity)
 	if err != nil && fromCache {
 		var vErr *account.AccountValidationError
 		if !errors.As(err, &vErr) {
@@ -946,7 +933,7 @@ func (q *QuotaService) FetchQuota(acc *account.Account, refreshCallback func(*ac
 			if loadErr != nil {
 				return nil, loadErr
 			}
-			buckets, err = q.retrieveUserQuota(token, project, acc.ID, isAntigravity)
+			buckets, bankedResets, err = q.retrieveUserQuotaWithResets(token, project, acc.ID, isAntigravity)
 		}
 	}
 	if err != nil {
@@ -961,9 +948,10 @@ func (q *QuotaService) FetchQuota(acc *account.Account, refreshCallback func(*ac
 	}
 
 	return &account.QuotaResult{
-		Buckets: buckets,
-		Tier:    tier,
-		Credits: credits,
+		Buckets:      buckets,
+		BankedResets: bankedResets,
+		Tier:         tier,
+		Credits:      credits,
 	}, nil
 }
 

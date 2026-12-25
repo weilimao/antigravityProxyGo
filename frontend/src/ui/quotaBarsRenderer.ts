@@ -14,6 +14,8 @@ import i18n from '../shared/i18n';
 import { renderNvidiaAccountQuota, renderGrokAccountQuota, renderWorkBuddyAccountQuota, renderOpenCodeAccountQuota, isDomesticWorkBuddyAccount, getRelativeResetTime, formatCooldownTime } from './accountCardHelpers';
 import { updateAggregateQuotaUI } from './aggregateQuotaUI';
 import { resolveBucketPercent, formatQuotaPercent } from './quotaPercentUtils';
+import { getCoveredBucketIdSet } from './bankedResetUtils';
+import { renderBankedResetsSection } from './bankedResetSection';
 
 // 构建单个配额进度条 DOM 行（供分组与非分组路径复用）
 function createQuotaBarRow(b: any, resetStr: string | null, rowClass: string): HTMLDivElement {
@@ -99,6 +101,11 @@ export function renderQuotaBars(containerEl: HTMLElement | null, buckets: any[],
         return;
     }
 
+    const bankedResets = (acc && acc.provider === 'antigravity' && state.bankedResetsCache)
+        ? (state.bankedResetsCache[accountId] || [])
+        : [];
+    const coveredBucketIds = getCoveredBucketIdSet(bankedResets);
+
     const hasGroups = buckets.some(b => b.group);
 
     if (hasGroups) {
@@ -138,7 +145,7 @@ export function renderQuotaBars(containerEl: HTMLElement | null, buckets: any[],
             groupContainer.className = `flex flex-col gap-1.5 bg-[#f8fafc]/60 dark:bg-[#20293d]/30 border border-slate-100 dark:border-slate-800/30 rounded-lg p-2 ${idx > 0 ? 'mt-1.5' : 'mt-1'}`;
             
             const groupTitle = document.createElement('div');
-            groupTitle.className = 'text-[10px] font-bold text-on-surface dark:text-white flex items-center justify-between border-b border-outline-variant/10 pb-1.5 mb-1';
+            groupTitle.className = 'text-[10px] font-bold text-on-surface dark:text-white flex items-center justify-between gap-1 border-b border-outline-variant/10 pb-1.5 mb-1';
             
             let cooldownBadge = '';
             if (isCategoryCooling) {
@@ -146,12 +153,20 @@ export function renderQuotaBars(containerEl: HTMLElement | null, buckets: any[],
                 cooldownBadge = `<span class="px-1 py-0.5 rounded bg-amber-500/10 text-amber-500 text-[8px] font-bold border border-amber-500/20">${isZH ? `${dateStr} 恢复` : `Resumes at ${dateStr}`}</span>`;
             }
 
+            const isCoveredByBankedReset = coveredBucketIds.size > 0 && groupBuckets.some(b => b.bucketId && coveredBucketIds.has(b.bucketId));
+            const coveredBadge = isCoveredByBankedReset
+                ? `<span class="px-1 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[8px] font-semibold border border-emerald-500/20 whitespace-nowrap">${dict.bankedResetCoveredBadge || (isZH ? '适用储备重置' : 'Resettable')}</span>`
+                : '';
+
             groupTitle.innerHTML = `
-                <div class="flex items-center gap-1.5">
-                    <span class="w-1.5 h-1.5 rounded-full ${isCategoryCooling ? 'bg-amber-500' : 'bg-primary'} animate-pulse"></span>
-                    <span>${groupName}</span>
+                <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="w-1.5 h-1.5 rounded-full ${isCategoryCooling ? 'bg-amber-500' : 'bg-primary'} animate-pulse flex-shrink-0"></span>
+                    <span class="truncate">${groupName}</span>
                 </div>
-                ${cooldownBadge}
+                <div class="flex items-center gap-1 flex-shrink-0">
+                    ${coveredBadge}
+                    ${cooldownBadge}
+                </div>
             `;
             groupContainer.appendChild(groupTitle);
 
@@ -170,6 +185,24 @@ export function renderQuotaBars(containerEl: HTMLElement | null, buckets: any[],
                 ? `${isZH ? '重置于: ' : 'Reset at: '}${new Date(b.resetTime).toLocaleString()}`
                 : null;
             containerEl.appendChild(createQuotaBarRow(b, resetStr, 'flex flex-col gap-0.5'));
+        });
+    }
+
+    // Antigravity 官方账号在配额数据就绪后常驻渲染卡片内「储备重置」区域（可兑换 / 暂不可用 / 0 次官方未发放）
+    if (acc && acc.provider === 'antigravity') {
+        renderBankedResetsSection({
+            containerEl,
+            accountId,
+            accountEmail: acc.email || accountId,
+            bankedResets,
+            buckets,
+            isZH,
+            dict,
+            onAfterClaim: (nextBuckets) => {
+                const latestContainer = document.getElementById(`quotaBars-${accountId}`) || containerEl;
+                const latestAcc = state.currentAccountsList?.find(a => a.id === accountId);
+                renderQuotaBars(latestContainer, nextBuckets, latestAcc?.cooldowns || {});
+            },
         });
     }
 }
@@ -455,6 +488,8 @@ export async function loadAccountQuota(accountId: string, containerEl: HTMLEleme
                 delete accForProbe.validationUrl;
             }
             state.quotaCache[accountId] = result.buckets;
+            if (!state.bankedResetsCache) state.bankedResetsCache = {};
+            state.bankedResetsCache[accountId] = Array.isArray(result.bankedResets) ? result.bankedResets : [];
             renderQuotaBars(activeContainer, result.buckets, cooldowns);
             updateAggregateQuotaUI();
 
