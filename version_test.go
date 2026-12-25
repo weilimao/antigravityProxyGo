@@ -6,7 +6,7 @@ import (
 )
 
 func TestAppVersion_Consistency(t *testing.T) {
-	expectedVersion := "1.9.2"
+	expectedVersion := "1.10.0"
 
 	if appVersion != expectedVersion {
 		t.Fatalf("expected appVersion to be %s, got %s", expectedVersion, appVersion)
