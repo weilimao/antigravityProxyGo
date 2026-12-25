@@ -15,6 +15,43 @@ import (
 //  2. 在免登录模式下将 loadCodeAssist / fetchAvailableModels / countTokens 纳入号池选号，防止无效占位 Token 直穿 Google；
 //  3. 在原生透传（nativePassthrough）及 429/503/404 跨号重试时，原位重写 JSON 载荷中的 project、sessionId 与 requestId，切断跨账号静态指纹关联。
 
+// v1InternalGuestPeripheralActions 列出免登录占位态（!isGoogleAuth）下需在本地静默消化的
+// v1internal 外围写入、状态与远控信令/通知动作（覆盖 v2.37.0~v2.43.1），防止无效占位 Token 直穿 Google 上游。
+// 已登录原生账号态保持直连透传，不经号池切号误操作其它账号。
+var v1InternalGuestPeripheralActions = []string{
+	"claimbankedquotareset",
+	"battlemodeautotrigger",
+	"battlemodeoverrides",
+	"setuseraccountsettings",
+	"setusersettings",
+	"updateusersettings",
+	"updateportableusersettings",
+	"setcodeassistglobalusersetting",
+	"writetrajectoryacls",
+	"registerwebpush",
+	"initiatemeshsession",
+	"connectinstance",
+	"updateinstance",
+	"deleteinstance",
+	"pollsignalingmessages",
+	"sendsignalingmessage",
+	"notifyuser",
+}
+
+// isV1InternalGuestPeripheralPath 判定请求路径是否命中免登录态本地静默拦截的外围写入或远控信令/通知动作。
+func isV1InternalGuestPeripheralPath(targetPath string) bool {
+	p := strings.ToLower(strings.TrimSpace(targetPath))
+	if !strings.Contains(p, "v1internal") {
+		return false
+	}
+	for _, action := range v1InternalGuestPeripheralActions {
+		if strings.Contains(p, action) {
+			return true
+		}
+	}
+	return false
+}
+
 // isV1InternalTelemetryEndpoint 判定是否为客户端向 Google 上报遥测/指标的 v1internal 接口。
 func isV1InternalTelemetryEndpoint(targetPath string) bool {
 	p := strings.ToLower(targetPath)
@@ -69,34 +106,17 @@ func (h *ProxyHandler) handleV1InternalPeripheralGuard(w http.ResponseWriter, ta
 		return true
 	}
 
-	// v2.37.0 新增 /v1internal:claimBankedQuotaReset、v2.41.1 用户设置写入及 v2.42.0~v2.43.0 外围状态/配置写入请求：
-	// 免登录态本地静默消化，防止无效占位 Token 直穿 Google 上游；
+	// 免登录态本地静默消化 v1internal 外围写入与远控信令/通知请求，防止无效占位 Token 直穿 Google 上游；
 	// 已登录原生账号态保持直连透传，不经号池切号误操作其它账号。
-	if !isGoogleAuth {
-		p := strings.ToLower(targetPath)
-		if strings.Contains(p, "claimbankedquotareset") ||
-			strings.Contains(p, "battlemodeautotrigger") ||
-			strings.Contains(p, "battlemodeoverrides") ||
-			strings.Contains(p, "setuseraccountsettings") ||
-			strings.Contains(p, "setusersettings") ||
-			strings.Contains(p, "updateusersettings") ||
-			strings.Contains(p, "updateportableusersettings") ||
-			strings.Contains(p, "setcodeassistglobalusersetting") ||
-			strings.Contains(p, "writetrajectoryacls") ||
-			strings.Contains(p, "registerwebpush") ||
-			strings.Contains(p, "initiatemeshsession") ||
-			strings.Contains(p, "connectinstance") ||
-			strings.Contains(p, "updateinstance") ||
-			strings.Contains(p, "deleteinstance") {
-			if h != nil && h.logFn != nil {
-				h.logFn(fmt.Sprintf("🛡️ [防关联拦截] 本地拦截免登录客户端外围写入请求 (%s)", targetPath))
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("Content-Length", "2")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{}`))
-			return true
+	if !isGoogleAuth && isV1InternalGuestPeripheralPath(targetPath) {
+		if h != nil && h.logFn != nil {
+			h.logFn(fmt.Sprintf("🛡️ [防关联拦截] 本地拦截免登录客户端外围写入请求 (%s)", targetPath))
 		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "2")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+		return true
 	}
 
 	return false

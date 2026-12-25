@@ -66,7 +66,7 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 		}
 	}
 
-	// 免登录占位态下 v1internal 用户设置写入及 BattleMode/Mesh/WebPush 外围触发应被本地静默拦截，防止占位 Token 泄漏
+	// 免登录占位态下 v1internal 用户设置写入、BattleMode/Mesh/WebPush 及远控信令/通知外围请求应被本地静默拦截，防止占位 Token 泄漏
 	for _, guestWritePath := range []string{
 		"/v1internal:setUserAccountSettings",
 		"/v1internal:setUserSettings",
@@ -79,7 +79,13 @@ func TestV1InternalGuard_BlocksNewTelemetryEndpoints(t *testing.T) {
 		"/v1internal:connectInstanceV2",
 		"/v1internal:updateInstance",
 		"/v1internal:deleteInstance",
+		"/v1internal:pollSignalingMessages",
+		"/v1internal:sendSignalingMessage",
+		"/v1internal:notifyUser",
 	} {
+		if !isV1InternalGuestPeripheralPath(guestWritePath) {
+			t.Fatalf("expected isV1InternalGuestPeripheralPath(%q) = true", guestWritePath)
+		}
 		reqGuest := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+guestWritePath, bytes.NewBufferString(`{}`))
 		reqGuest.Header.Set("Content-Type", "application/json")
 		reqGuest.Header.Set("Authorization", "Bearer mock-guest-token")
@@ -214,5 +220,105 @@ func TestV1InternalGuard_DirectModePassThroughTelemetry(t *testing.T) {
 	}
 	if hits := atomic.LoadInt32(&upstreamHits); hits != 2 {
 		t.Fatalf("expected 2 upstream hits in direct mode, got %d", hits)
+	}
+}
+
+func TestV1InternalGuard_GuestRemoteSignalingMatcherAndLoggedInPassThrough(t *testing.T) {
+	// 1. 单元测试：大小写变体与查询参数命中，推理/配额/非 v1internal 路径不误判
+	for _, wantMatch := range []string{
+		"/v1internal:pollSignalingMessages",
+		"/v1internal:POLLSIGNALINGMESSAGES?alt=json",
+		"/v1internal:sendSignalingMessage",
+		"/v1internal:notifyUser?foo=bar",
+	} {
+		if !isV1InternalGuestPeripheralPath(wantMatch) {
+			t.Fatalf("expected isV1InternalGuestPeripheralPath(%q) = true", wantMatch)
+		}
+	}
+	for _, wantNoMatch := range []string{
+		"/v1internal:streamGenerateContent",
+		"/v1internal:generateText",
+		"/v1internal:tabChat",
+		"/v1internal:fetchAvailableModels",
+		"/v1internal:retrieveUserQuotaSummary",
+		"/v1/notifyUser",
+		"",
+	} {
+		if isV1InternalGuestPeripheralPath(wantNoMatch) {
+			t.Fatalf("expected isV1InternalGuestPeripheralPath(%q) = false", wantNoMatch)
+		}
+	}
+
+	// 2. 业务边界测试：号池模式下，客户端携带合法 Google OAuth Token (ya29.) 时，
+	//    远控信令与通知接口必须原样放行透传至上游，不得被免登分支误拦截。
+	var seenPaths []string
+	var seenAuths []string
+	rt := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		seenPaths = append(seenPaths, req.URL.Path)
+		seenAuths = append(seenAuths, req.Header.Get("Authorization"))
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}, nil
+	})
+
+	h, accMgr, _ := newTestProxyHandler(t, rt)
+	accMgr.AddAccount(&account.Account{
+		ID:          "pool-remote-1",
+		Email:       "pool-remote@gmail.com",
+		Provider:    "antigravity",
+		AccessToken: "ya29.pool-remote-1",
+		Enabled:     true,
+	})
+
+	remotePaths := []string{
+		"/v1internal:pollSignalingMessages",
+		"/v1internal:sendSignalingMessage",
+		"/v1internal:notifyUser",
+	}
+	for _, ep := range remotePaths {
+		req := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+ep, bytes.NewBufferString(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer ya29.client-logged-in")
+		req.Header.Set("User-Agent", "antigravity/hub/2.43.1 (aidev_client; os_type=windows; arch=amd64; cl=1051944599)")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"ok":true}` {
+			t.Fatalf("%s (logged-in): expected upstream passthrough 200 {\"ok\":true}, got %d %q", ep, rec.Code, rec.Body.String())
+		}
+	}
+	if len(seenPaths) != len(remotePaths) {
+		t.Fatalf("expected %d upstream hits for logged-in remote signaling, got %d", len(remotePaths), len(seenPaths))
+	}
+	for i, auth := range seenAuths {
+		if auth != "Bearer ya29.client-logged-in" {
+			t.Fatalf("attempt %d (%s): expected native client token preserved, got %q", i, seenPaths[i], auth)
+		}
+	}
+
+	// 3. 纯直连模式（无号池、无中继）：即便免登占位 Token 也原样透传零干预
+	var directHits int32
+	rtDirect := mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&directHits, 1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"direct":true}`)),
+		}, nil
+	})
+	hDirect, _, _ := newTestProxyHandler(t, rtDirect)
+	for _, ep := range remotePaths {
+		req := httptest.NewRequest("POST", "https://daily-cloudcode-pa.googleapis.com"+ep, bytes.NewBufferString(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer mock-guest-token")
+		rec := httptest.NewRecorder()
+		hDirect.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"direct":true}` {
+			t.Fatalf("%s (direct mode): expected passthrough 200 {\"direct\":true}, got %d %q", ep, rec.Code, rec.Body.String())
+		}
+	}
+	if hits := atomic.LoadInt32(&directHits); hits != int32(len(remotePaths)) {
+		t.Fatalf("expected %d direct upstream hits, got %d", len(remotePaths), hits)
 	}
 }
