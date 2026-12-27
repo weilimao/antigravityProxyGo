@@ -32,6 +32,7 @@ function makeElement(id: string, initialClasses: string[] = []) {
     className: initialClasses.join(' '),
     classList: createClassList(initialClasses),
     textContent: '',
+    innerHTML: '',
     style: {} as Record<string, string>,
     onclick: null as Function | null,
     addEventListener: (event: string, fn: Function) => {
@@ -144,10 +145,24 @@ async function runTests() {
     emitBackend('app:update-available', {
       currentVersion: 'v1.0.0',
       latestVersion: 'v1.0.5',
-      releaseNotes: 'Bug fixes',
+      releaseNotes: '### v1.0.5 更新日志\n\n- **修复问题**：优化 `update.go` 逻辑',
       assets: [{ name: 'antigravity-proxy-1.0.5-setup.exe', size: 1024 }],
     });
     assert.strictEqual(isModalVisible(), true, '发现新版本时应打开弹窗');
+    assert.strictEqual(
+      elements.updateModalChangelogContainer.classList.contains('hidden'),
+      false,
+      '有更新日志时应展示日志容器'
+    );
+    assert.ok(
+      elements.updateModalChangelog.innerHTML.includes('<h3>v1.0.5 更新日志</h3>'),
+      '更新日志应渲染为 Markdown HTML 标题而非源码'
+    );
+    assert.ok(
+      elements.updateModalChangelog.innerHTML.includes('<strong>修复问题</strong>')
+        && elements.updateModalChangelog.innerHTML.includes('<code>update.go</code>'),
+      '更新日志应正确渲染粗体与行内代码'
+    );
 
     let downloadResolve: (val: any) => void = () => {};
     invokeMockHandler = async (channel) => {
@@ -226,6 +241,11 @@ async function runTests() {
     assert.strictEqual(isModalVisible(), true, '发现已有下载的最新版本时应直接弹出安装弹窗');
     assert.strictEqual(elements.updateModalStatusTitle.textContent, '已下载最新版本，是否立即重启安装？');
     assert.strictEqual(elements.btnUpdateModalConfirm.textContent, '立即重启');
+    assert.strictEqual(
+      elements.updateModalChangelog.innerHTML,
+      '<p>Cached release notes</p>',
+      '已下载直达安装弹窗同样应渲染 Markdown 日志'
+    );
 
     // 点击「立即重启」触发 app:install-update
     elements.btnUpdateModalConfirm.click();

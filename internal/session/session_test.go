@@ -509,3 +509,105 @@ func TestRouter_HasBinding(t *testing.T) {
 	}
 }
 
+func TestRouter_PreviewAssignAccount_NoMutation(t *testing.T) {
+	tempDir := t.TempDir()
+	r := NewRouter()
+	r.Init(tempDir)
+
+	acc1 := &account.Account{ID: "acc-1", Email: "acc1@gmail.com"}
+	acc2 := &account.Account{ID: "acc-2", Email: "acc2@gmail.com"}
+	pool := []*account.Account{acc1, acc2}
+	key := "acc:ag:deadbeef"
+
+	preview1 := r.PreviewAssignAccount(key, pool)
+	preview2 := r.PreviewAssignAccount(key, pool)
+	if preview1 == nil || preview2 == nil || preview1.ID != preview2.ID {
+		t.Fatalf("expected deterministic non-nil preview account, got %v and %v", preview1, preview2)
+	}
+	if r.HasBinding(key) {
+		t.Fatalf("expected PreviewAssignAccount not to bind session %s", key)
+	}
+	if got := r.GetSessionCount(); got != 0 {
+		t.Fatalf("expected session count 0 after PreviewAssignAccount, got %d", got)
+	}
+
+	// 若会话已绑定有效账号，预览必须返回已绑定账号且不改动映射数量
+	_ = r.GetOrAssignAccount(key, []*account.Account{acc2}, nil)
+	if got := r.PreviewAssignAccount(key, pool); got == nil || got.ID != acc2.ID {
+		t.Fatalf("expected preview to honor sticky binding %s, got %v", acc2.ID, got)
+	}
+	if got := r.GetSessionCount(); got != 1 {
+		t.Fatalf("expected session count 1, got %d", got)
+	}
+}
+
+func TestRouter_GetOrAssignAccount_LeastBoundAndExpireFilter(t *testing.T) {
+	tempDir := t.TempDir()
+	r := NewRouter()
+	r.Init(tempDir)
+
+	acc1 := &account.Account{ID: "acc-1", Email: "acc1@gmail.com"}
+	acc2 := &account.Account{ID: "acc-2", Email: "acc2@gmail.com"}
+	pool := []*account.Account{acc1, acc2}
+
+	// (a) 已超过 30m sessionTTLMS 但未 GC 清理的旧条目不应再占号
+	nowMS := time.Now().UnixNano() / int64(time.Millisecond)
+	r.Lock()
+	r.sessionMap["acc:ag:expired1"] = SessionEntry{AccountID: acc1.ID, LastActive: nowMS - sessionTTLMS - 5000}
+	r.sessionMap["acc:ag:active01"] = SessionEntry{AccountID: acc2.ID, LastActive: nowMS}
+	r.Unlock()
+
+	picked := r.GetOrAssignAccount("acc:ag:fresh001", pool, nil)
+	if picked == nil || picked.ID != acc1.ID {
+		t.Fatalf("expected expired binding on acc-1 ignored and fresh session routed to acc-1, got %v", picked)
+	}
+	r.RLock()
+	_, expiredStillThere := r.sessionMap["acc:ag:expired1"]
+	r.RUnlock()
+	if expiredStillThere {
+		t.Fatalf("expected expired entry pruned during slow-path assignment")
+	}
+
+	// (b) 全员均 >= 1 个活跃会话时，新增两个会话必须严格按最少活跃会话数均分为 2:2
+	for i := 0; i < 2; i++ {
+		key := "acc:ag:extra00" + string(rune('a'+i))
+		_ = r.GetOrAssignAccount(key, pool, nil)
+	}
+	counts := make(map[string]int)
+	for _, b := range r.GetBindings() {
+		counts[b.AccountID]++
+	}
+	if counts[acc1.ID] != 2 || counts[acc2.ID] != 2 {
+		t.Fatalf("expected balanced 2:2 active sessions across accounts, got acc-1=%d acc-2=%d", counts[acc1.ID], counts[acc2.ID])
+	}
+}
+
+func TestRouter_UnbindSessionIfAccount(t *testing.T) {
+	tempDir := t.TempDir()
+	r := NewRouter()
+	r.Init(tempDir)
+
+	acc1 := &account.Account{ID: "acc-1", Email: "acc1@gmail.com"}
+	acc2 := &account.Account{ID: "acc-2", Email: "acc2@gmail.com"}
+	key := "acc:ag:cond0001"
+
+	_ = r.GetOrAssignAccount(key, []*account.Account{acc1}, nil)
+
+	// 账号不匹配时不误删
+	if r.UnbindSessionIfAccount(key, acc2.ID) {
+		t.Fatalf("expected UnbindSessionIfAccount to return false when account does not match")
+	}
+	if got := r.GetBoundAccountID(key); got != acc1.ID {
+		t.Fatalf("expected binding %s preserved, got %q", acc1.ID, got)
+	}
+
+	// 账号匹配时精确解绑
+	if !r.UnbindSessionIfAccount(key, acc1.ID) {
+		t.Fatalf("expected UnbindSessionIfAccount to return true when account matches")
+	}
+	if r.HasBinding(key) {
+		t.Fatalf("expected session %s unbound after matching UnbindSessionIfAccount", key)
+	}
+}
+
+

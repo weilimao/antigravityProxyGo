@@ -72,12 +72,14 @@ type serveContext struct {
 	logPrefix        string
 	rawSessionKey    string
 	sessionKey       string
-	maxBodyBytes     int64 // 非流式读取上限(io.LimitReader)
+	contextKey       string // 上下文状态键（主对话同 sessionKey；子代理带 :sub:<cascade8> 隔离锚点与活跃度）
+	maxBodyBytes     int64  // 非流式读取上限(io.LimitReader)
 
 	// 切号后阈值压缩状态: 记录上一次已路由/绑定的账号与本请求摘要状态
-	lastRoutedAccountID string
-	freshlySummarized   bool
-	relayCompacted      bool
+	lastRoutedAccountID       string
+	preferredSummaryAccountID string
+	freshlySummarized         bool
+	relayCompacted            bool
 
 	// retry-loop 写入,logRequestToTracker 读
 	currentAttemptIndex int
@@ -210,9 +212,23 @@ func (sc *serveContext) pickSessionPoolAccount(channel string, withRouterLog boo
 	if len(filtered) > 0 {
 		routable := filtered
 		// 同会话已有活跃粘性/伴生绑定且仍在可用集中时，保持原账号不断连（避免同会话高阶思考+低阶执行跨号错位）；
+		// 若刚完成预压缩摘要且尚未落绑定，则精准对齐到摘要同号以防跨号关联与幽灵占号；
 		// 仅在首次分配新会话或原绑定号已失效时，触发低阶优先分层收敛。
 		if sc.h.sessionRouter.FindStickyAccount(sc.sessionKey, filtered) == nil {
-			routable = sc.h.accountMgr.SelectPriorityTierAccounts(filtered, channel, sc.currentModel)
+			matchedSummaryAcc := (*account.Account)(nil)
+			if sc.preferredSummaryAccountID != "" {
+				for _, a := range filtered {
+					if a != nil && a.ID == sc.preferredSummaryAccountID {
+						matchedSummaryAcc = a
+						break
+					}
+				}
+			}
+			if matchedSummaryAcc != nil {
+				routable = []*account.Account{matchedSummaryAcc}
+			} else {
+				routable = sc.h.accountMgr.SelectPriorityTierAccounts(filtered, channel, sc.currentModel)
+			}
 		}
 		var logFn func(string)
 		if withRouterLog {
@@ -272,6 +288,7 @@ func (sc *serveContext) maybeCompactAfterAccountSwitch(poolChannel string, picke
 	}
 	meta := IdleCompactRequestMeta{
 		TargetHost:         sc.targetHost,
+		ContextKey:         sc.contextKey,
 		InboundUserAgent:   sc.inboundUA,
 		InboundHeaders:     sc.r.Header.Clone(),
 		AccountSwitching:   true,

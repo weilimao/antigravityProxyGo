@@ -478,6 +478,8 @@
 </div>
 <!-- 按模型聚合的性能统计条 (近 N 条,跟随搜索/筛选联动) -->
 <div id="modelPerfBar"></div>
+<!-- 按会话消耗汇总条 (点击会话 ID 或搜索唯一会话时聚焦横幅, 否则展示活跃会话速览胶囊) -->
+<div id="sessionSummaryBar"></div>
 <!-- 内容数据框 -->
 <div class="flex-grow overflow-y-auto">
 <!-- 模型统计面板 -->
@@ -579,10 +581,10 @@
 <table class="w-full text-left table-fixed border-collapse" id="logsTable">
 <thead>
 <tr class="border-b border-outline-variant/40 bg-slate-100/50 dark:bg-white/[0.03] text-outline dark:text-outline-variant select-none">
-<th class="py-3 px-3 text-[11px] font-semibold uppercase tracking-wider w-[8.5%]" data-i18n="colTime">时间</th>
-<th class="py-3 px-3 text-[11px] font-semibold uppercase tracking-wider w-[16.5%]" data-i18n="colMethodHost">请求方式 &amp; 域名</th>
-<th class="py-3 px-3 text-[11px] font-semibold uppercase tracking-wider w-[13.5%]" data-i18n="colPath">API 接口</th>
-<th class="py-3 px-2 text-[11px] font-semibold uppercase tracking-wider w-[8%]" data-i18n="colSession">会话 ID</th>
+<th class="py-3 px-3 text-[11px] font-semibold uppercase tracking-wider w-[8%]" data-i18n="colTime">时间</th>
+<th class="py-3 px-3 text-[11px] font-semibold uppercase tracking-wider w-[13.5%]" data-i18n="colMethodHost">请求方式 &amp; 域名</th>
+<th class="py-3 px-3 text-[11px] font-semibold uppercase tracking-wider w-[11.5%]" data-i18n="colPath">API 接口</th>
+<th class="py-3 px-2 text-[11px] font-semibold uppercase tracking-wider w-[13%]" data-i18n="colSession">会话 ID</th>
 <th class="py-3 px-3 text-[11px] font-semibold uppercase tracking-wider w-[13.5%]" data-i18n="colModel">模型</th>
 <th class="py-3 px-3 text-[11px] font-semibold uppercase tracking-wider text-left w-[10%]" data-i18n="tokenConsumption">Token 消耗</th>
 <th class="py-3 px-2 text-[11px] font-semibold uppercase tracking-wider text-left w-[6.5%]" data-i18n="colPrice">价值</th>

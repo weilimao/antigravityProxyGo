@@ -672,6 +672,8 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 代理侧会话不活跃超时自动压缩（默认关闭；优先在 18444 二次压缩前执行并阻止双重压缩）
+	// 路由/粘性键 sessionKey 继续按 root_cascade_id 保持主子同号；上下文状态键 contextKey 按 cascade_id 隔离锚点与活跃度。
+	contextKey := session.ContextKeyForPayload(sessionKey, bodyBytes)
 	preAnchorBody := bodyBytes
 	prevBoundAccountID := ""
 	if h.sessionRouter != nil {
@@ -680,12 +682,17 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	idleCompacted := false
 	freshlySummarized := false
 	var preExcludedAccountIDs map[string]bool
+	var preferredSummaryAccountID string
 	if ic := h.ensureIdleCompactor(); ic != nil && len(bodyBytes) > 0 {
 		compactMeta := IdleCompactRequestMeta{
 			TargetHost:       targetHost,
+			ContextKey:       contextKey,
 			InboundUserAgent: inboundUA,
 			InboundHeaders:   r.Header.Clone(),
 			Channel:          poolChannel,
+			OnSummaryAccountSelected: func(accID string) {
+				preferredSummaryAccountID = accID
+			},
 			OnAccountRejected: func(accID string) {
 				if accID == "" {
 					return
@@ -703,6 +710,9 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			idleCompacted = true
 			freshlySummarized = summarized
 		}
+	}
+	if !idleCompacted || !freshlySummarized || (preExcludedAccountIDs != nil && preExcludedAccountIDs[preferredSummaryAccountID]) {
+		preferredSummaryAccountID = ""
 	}
 
 	// 代理侧主动会话优化与压缩核心 (仅针对 18444 第三方平台调用打到 18443 时生效，原生 Antigravity 客户端保持原始请求体透传)
@@ -828,11 +838,13 @@ func (h *ProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logPrefix:           logPrefix,
 		rawSessionKey:       rawSessionKey,
 		sessionKey:          sessionKey,
+		contextKey:          contextKey,
 		maxBodyBytes:        maxBodyBytes,
-		lastRoutedAccountID: prevBoundAccountID,
-		excludedAccountIDs:  preExcludedAccountIDs,
-		freshlySummarized:   freshlySummarized,
-		relayCompacted:      relayCompacted,
+		lastRoutedAccountID:       prevBoundAccountID,
+		preferredSummaryAccountID: preferredSummaryAccountID,
+		excludedAccountIDs:        preExcludedAccountIDs,
+		freshlySummarized:         freshlySummarized,
+		relayCompacted:            relayCompacted,
 	}
 	// headersSent / allocatedAccount / inTokens / outTokens / cachedTokens / logged /
 	// currentAttemptIndex 零值初始化,在 forward/classify/retry 阶段原地读写。

@@ -15,9 +15,11 @@ import (
 )
 
 const (
-	idleCompactAnchorTTLMS    int64 = 24 * 60 * 60 * 1000
-	idleCompactAnchorMaxCount       = 500
-	idleCompactSummaryTimeout       = 35 * time.Second
+	idleCompactAnchorTTLMS           int64 = 24 * 60 * 60 * 1000
+	idleCompactAnchorMaxCount              = 500
+	idleCompactSummaryTimeout              = 60 * time.Second
+	idleCompactLargeSummaryTimeout         = 90 * time.Second
+	idleCompactLargeContextThreshold       = 200000
 )
 
 // IdleCompactSummaryCaller 抽象摘要生成调用，便于单测注入 Mock，默认实现直连上游执行同步摘要。
@@ -248,22 +250,27 @@ func (ic *IdleCompactor) ProcessRequestDetailed(
 		return bodyBytes, false, false
 	}
 	meta = enrichIdleCompactRequestMeta(meta, env)
+	routingKey := sessionKey
+	contextKey := strings.TrimSpace(meta.ContextKey)
+	if contextKey == "" {
+		contextKey = session.ContextKeyForPayload(routingKey, bodyBytes)
+	}
 
-	// 同会话串行加锁，防止紧邻并发请求重复触发摘要生成
-	sessMu := ic.lockForSession(sessionKey)
+	// 同上下文会话串行加锁，防止紧邻并发请求重复触发摘要生成；主子代理按 contextKey 隔离锁与锚点。
+	sessMu := ic.lockForSession(contextKey)
 	sessMu.Lock()
 	defer sessMu.Unlock()
 
 	nowMS := ic.nowMS()
-	anchor := ic.getValidAnchor(sessionKey, nowMS)
+	anchor := ic.getValidAnchor(contextKey, nowMS)
 	nativeCompacted := isNativeCompactedContents(env.contents)
 
 	var activity session.SessionActivity
 	var hasActivity bool
 	if tracker != nil {
-		activity, hasActivity = tracker.Get(sessionKey)
+		activity, hasActivity = tracker.Get(contextKey)
 	}
-	hasBinding := router == nil || router.HasBinding(sessionKey)
+	hasBinding := router == nil || router.HasBinding(routingKey)
 	thresholdMS := int64(cfg.IdleThresholdSecs) * 1000
 
 	// ── 分支 1：检查是否命中既有的前缀锚点缓存 ──
@@ -290,9 +297,9 @@ func (ic *IdleCompactor) ProcessRequestDetailed(
 
 			if !(contextTokens >= cfg.MinContextTokens && (!hasBinding || isIdleTimedOut || meta.AccountSwitching)) {
 				if outBytes, err := env.marshalWithContents(effectiveContents); err == nil {
-					ic.touchAnchor(sessionKey, nowMS)
+					ic.touchAnchor(contextKey, nowMS)
 					ic.logf("⚡ [超时自动压缩] 会话 %s 命中摘要锚点复用（原始 %d 条 → 有效 %d 条，约 %d tokens）",
-						sessionKey, len(env.contents), len(effectiveContents), effTokens)
+						contextKey, len(env.contents), len(effectiveContents), effTokens)
 					return outBytes, true, false
 				}
 				return bodyBytes, false, false
@@ -300,7 +307,7 @@ func (ic *IdleCompactor) ProcessRequestDetailed(
 
 			// 二次超时、会话绑定已失效或发生跨账号切换且仍满足压缩门槛：基于 effectiveContents 执行新一轮重压缩
 			outBytes, okCompact := ic.compactAndSaveAnchor(
-				ctx, env, sessionKey, currentModel, cfg, caller, meta,
+				ctx, env, routingKey, contextKey, currentModel, cfg, caller, meta,
 				effectiveContents, len(anchor.PrefixContents), anchor.PrefixCount,
 				effTokens, idleDurationMS, bypassIdle, nowMS, bodyBytes,
 			)
@@ -308,8 +315,8 @@ func (ic *IdleCompactor) ProcessRequestDetailed(
 		}
 
 		// 前缀不匹配（客户端执行了原生 /compact、编辑历史或回溯分支），清理失效锚点后按新请求重算
-		ic.deleteAnchor(sessionKey)
-		ic.logf("🧹 [超时自动压缩] 会话 %s 历史前缀已变更（如原生压缩或编辑回溯），已自动清理旧代理锚点", sessionKey)
+		ic.deleteAnchor(contextKey)
+		ic.logf("🧹 [超时自动压缩] 会话 %s 历史前缀已变更（如原生压缩或编辑回溯），已自动清理旧代理锚点", contextKey)
 	}
 
 	// ── 分支 2：无有效锚点，按「先上下文门槛 → 再绑定存在性/切号/不活跃时间阈值」依次校验 ──
@@ -348,7 +355,7 @@ func (ic *IdleCompactor) ProcessRequestDetailed(
 	}
 
 	outBytes, okCompact := ic.compactAndSaveAnchor(
-		ctx, env, sessionKey, currentModel, cfg, caller, meta,
+		ctx, env, routingKey, contextKey, currentModel, cfg, caller, meta,
 		env.contents, 0, 0,
 		contextTokens, idleDurationMS, bypassIdle, nowMS, bodyBytes,
 	)
@@ -358,7 +365,8 @@ func (ic *IdleCompactor) ProcessRequestDetailed(
 func (ic *IdleCompactor) compactAndSaveAnchor(
 	ctx context.Context,
 	env *contentsEnvelope,
-	sessionKey string,
+	routingKey string,
+	contextKey string,
 	currentModel string,
 	cfg settings.IdleCompactConfig,
 	caller IdleCompactSummaryCaller,
@@ -375,7 +383,7 @@ func (ic *IdleCompactor) compactAndSaveAnchor(
 	splitIdx, mergeIntoFirstRecent := findSafeCompactSplitIndexWithMode(workingContents, cfg.KeepRecentTurns)
 	if splitIdx < 2 || splitIdx <= workingPrefixOffset {
 		ic.logf("⏭️ [超时自动压缩] 会话 %s 上下文虽达标（≈%d tokens >= %d），但消息边界不足以安全切分（共 %d 条），已原样透传",
-			sessionKey, contextTokens, cfg.MinContextTokens, len(workingContents))
+			contextKey, contextTokens, cfg.MinContextTokens, len(workingContents))
 		return originalBody, false
 	}
 
@@ -385,12 +393,12 @@ func (ic *IdleCompactor) compactAndSaveAnchor(
 	olderTokens := estimateContentsTokens(older)
 	workingTokens := estimateContentsTokens(workingContents)
 	if splitIdx <= 2 && isNativeCompactedContents(older) {
-		ic.logf("⏭️ [超时自动压缩] 会话 %s 前部仅余既往摘要，无需重复压缩，已原样透传", sessionKey)
+		ic.logf("⏭️ [超时自动压缩] 会话 %s 前部仅余既往摘要，无需重复压缩，已原样透传", contextKey)
 		return originalBody, false
 	}
 	if workingTokens > 0 && olderTokens*10 < workingTokens && olderTokens < 2000 {
 		ic.logf("⏭️ [超时自动压缩] 会话 %s 可压缩旧轮次仅约 %d/%d tokens（收益过低），已原样透传",
-			sessionKey, olderTokens, workingTokens)
+			contextKey, olderTokens, workingTokens)
 		return originalBody, false
 	}
 
@@ -411,25 +419,26 @@ func (ic *IdleCompactor) compactAndSaveAnchor(
 
 	if meta.AccountSwitching {
 		ic.logf("🗜️ [切号自动压缩] 会话 %s 触发压缩（上下文≈%d tokens >= %d，账号切换跳过时间阈值），正在调用 %s 生成 7 章节摘要...",
-			sessionKey, contextTokens, cfg.MinContextTokens, summaryModel)
+			contextKey, contextTokens, cfg.MinContextTokens, summaryModel)
 	} else if bypassIdle {
 		ic.logf("🗜️ [超时自动压缩] 会话 %s 触发压缩（上下文≈%d tokens >= %d，未命中活跃会话绑定，跳过时间阈值），正在调用 %s 生成 7 章节摘要...",
-			sessionKey, contextTokens, cfg.MinContextTokens, summaryModel)
+			contextKey, contextTokens, cfg.MinContextTokens, summaryModel)
 	} else {
 		ic.logf("🗜️ [超时自动压缩] 会话 %s 触发压缩（上下文≈%d tokens >= %d，闲置 %ds >= %ds），正在调用 %s 生成 7 章节摘要...",
-			sessionKey, contextTokens, cfg.MinContextTokens, idleDurationMS/1000, cfg.IdleThresholdSecs, summaryModel)
+			contextKey, contextTokens, cfg.MinContextTokens, idleDurationMS/1000, cfg.IdleThresholdSecs, summaryModel)
 	}
 
 	start := time.Now()
-	summaryCtx, cancel := context.WithTimeout(ctx, idleCompactSummaryTimeout)
+	summaryTimeout := resolveSummaryTimeout(contextTokens)
+	summaryCtx, cancel := context.WithTimeout(ctx, summaryTimeout)
 	defer cancel()
 
 	var summaryText string
 	if caller != nil {
-		summaryText, err = caller(summaryCtx, sessionKey, summaryModel, summaryPromptContents)
+		summaryText, err = caller(summaryCtx, routingKey, summaryModel, summaryPromptContents)
 	} else {
 		var usedModel string
-		summaryText, usedModel, err = ic.defaultSummaryCallerWithMeta(summaryCtx, sessionKey, currentModel, summaryModel, summaryPromptContents, meta)
+		summaryText, usedModel, err = ic.defaultSummaryCallerWithMeta(summaryCtx, routingKey, currentModel, summaryModel, summaryPromptContents, meta, summaryTimeout)
 		if usedModel != "" {
 			summaryModel = usedModel
 		}
@@ -476,7 +485,7 @@ func (ic *IdleCompactor) compactAndSaveAnchor(
 	}
 
 	if newRawPrefixCount > 0 && newRawPrefixCount <= len(env.contents) {
-		ic.saveAnchor(sessionKey, &compactAnchor{
+		ic.saveAnchor(contextKey, &compactAnchor{
 			PrefixCount:    newRawPrefixCount,
 			PrefixHash:     hashContentsPrefix(env.contents, newRawPrefixCount),
 			PrefixContents: []json.RawMessage{prefixMsg},
@@ -487,7 +496,7 @@ func (ic *IdleCompactor) compactAndSaveAnchor(
 
 	afterTokens := estimateEnvelopeTokensWithContents(env, newContents)
 	ic.logf("✅ [超时自动压缩] 会话 %s 压缩完成 | 模型: %s | 耗时: %dms | 消息: %d→%d 条 | 估算上下文: ~%d → ~%d tokens",
-		sessionKey, summaryModel, time.Since(start).Milliseconds(), len(env.contents), len(newContents), contextTokens, afterTokens)
+		contextKey, summaryModel, time.Since(start).Milliseconds(), len(env.contents), len(newContents), contextTokens, afterTokens)
 
 	return newBodyBytes, true
 }

@@ -3,6 +3,13 @@ import { formatDuration } from './dashboardUtils';
 import { maybeDrawTrendChart, redrawTrendChartAnimated } from './dashboardTrends';
 import { LogsRowSlot, logsRowSlots, viewBtnLogMap, buildLogsRowSlot, updateLogsRowSlot, mergeRetryRows } from './dashboardLogs';
 import { renderModelPerfBar } from './dashboardModelPerf';
+import {
+    syncSessionSummariesForLogs,
+    rebuildRowSessionProgress,
+    renderSessionSummaryBar,
+    toggleSessionSelection,
+    resetSessionSummaryBarSig,
+} from './dashboardSessionStats';
 import { initBenchmarkEvents, refreshBenchmarkI18n } from './dashboardBenchmark';
 import { ensureBenchmarkTimer, stopBenchmarkTimer } from './dashboardBenchmarkTimer';
 import { initModalDom, showModal, hideModal } from './dashboardModal';
@@ -126,25 +133,28 @@ function stopUsagePolling() {
     }
 }
 
-
-
-
 // Toggles in Header
 let toggleZH: HTMLElement | null;
 let toggleEN: HTMLElement | null;
 let toggleTheme: HTMLElement | null;
 let themeIcon: HTMLElement | null;
 
-
-
-
-
 // Filter and render logs table with pagination
 export function renderLogsTable() {
     const dict = i18n[state.currentLanguage] || {};
 
+    syncSessionSummariesForLogs(state.allRequests, () => {
+        if (state.activeView === 'dashboard' && state.activeTab === 'logs') {
+            renderLogsTable();
+        }
+    });
+    rebuildRowSessionProgress(state.allRequests);
+
     // Filter requests
     const filtered = state.allRequests.filter(log => {
+        if (state.selectedSessionId && (log.sessionId || '').trim() !== state.selectedSessionId) {
+            return false;
+        }
         // Status filter
         if (state.logStatusFilter === 'success') {
             if (log.statusCode >= 400) return false;
@@ -204,10 +214,11 @@ export function renderLogsTable() {
     // 统计/计费仍在后端单条 RequestLog 精确记账,此处不回写 state.allRequests。
     const deduped = mergeRetryRows(filtered);
 
+    const hasActiveFilter = !!(state.searchQuery || state.logStatusFilter !== 'all' || state.selectedSessionId);
     // Update total count badge
     logCountBadge = document.getElementById('logCountBadge');
     if (logCountBadge) {
-        if (state.searchQuery || state.logStatusFilter !== 'all') {
+        if (hasActiveFilter) {
             logCountBadge.textContent = state.currentLanguage === 'zh'
                 ? `筛选 ${deduped.length} / 共 ${state.allRequests.length} 条`
                 : `Filtered ${deduped.length} / ${state.allRequests.length}`;
@@ -237,7 +248,7 @@ export function renderLogsTable() {
     if (paginated.length === 0) {
         // Empty state: drop the row pool and show a single placeholder row.
         logsRowSlots.length = 0;
-        const emptyTip = (state.searchQuery || state.logStatusFilter !== 'all')
+        const emptyTip = hasActiveFilter
             ? (state.currentLanguage === 'zh' ? '未找到匹配的请求日志' : 'No matching request logs found')
             : (dict.noLogs || '暂无日志');
         logsTableBody.innerHTML = `<tr><td colspan="12" class="p-12 text-center text-outline dark:text-outline-variant font-sans text-[13px]"><div class="flex flex-col items-center justify-center gap-2"><span class="material-symbols-outlined text-[32px] text-outline/40">search_off</span><span>${emptyTip}</span></div></td></tr>`;
@@ -326,9 +337,9 @@ export function renderLogsTable() {
         paginationControls.replaceChildren(frag);
     }
 
-    // 顶部「按模型聚合性能统计」条: 基于与表格一致的 filtered 列表(search/状态过滤已生效),
-    // 不使用 mergeRetryRows 折叠 —— 客户端多次独立 HTTP 请求在性能统计上仍是多次真实事件。
+    // 顶部「按模型聚合性能统计」条 & 「按会话消耗汇总」条
     renderModelPerfBar(filtered);
+    renderSessionSummaryBar(filtered, state.allRequests);
 }
 
 // Multi-language Text Translation
@@ -382,39 +393,24 @@ export function setLanguage(lang: string) {
     }
 
     updateStatusLabel();
-    // 语言切换后缓存命中率卡片的下拉文案需重建:重置 dirty-check sig 强制下次重画。
+    // 语言切换后重刷下拉/汇总条签名:
     hitRateFilter.resetPoolFilterSig();
     hitRateFilter.renderPoolFilterSelect();
+    resetSessionSummaryBarSig();
     if (state.statsData) {
         hitRateFilter.computeHitRateByPool(state.statsData);
     }
     ipcRenderer.send('get-state');
 
     // Trigger re-rendering of dynamic UI components with the new language
-    if (state.callbacks.renderAccounts && state.currentAccountsList) {
-        state.callbacks.renderAccounts(state.currentAccountsList);
-    }
-    if (state.callbacks.updateAggregateQuotaUI) {
-        state.callbacks.updateAggregateQuotaUI();
-    }
-    if (state.callbacks.updateAnalyzeAccountSelect) {
-        state.callbacks.updateAnalyzeAccountSelect();
-    }
-    if (state.callbacks.updateRemoteStatus) {
-        state.callbacks.updateRemoteStatus();
-    }
-    if (state.callbacks.renderLogsTable && state.lastBackendData && state.lastBackendData.logs) {
-        state.callbacks.renderLogsTable();
-    }
-    if ((state.callbacks as any).refreshRelayUI) {
-        (state.callbacks as any).refreshRelayUI();
-    }
-    // 语言切换后重刷 Other 弹窗「选择已有组」与「默认模型」下拉占位文案:
-    // 这两处由 otherAccountModal.ts innerHTML 动态写入,绕过 data-i18n 遍历,
-    // 需显式重刷避免弹窗重开时冒旧语言。NVIDIA 专属模型来源徽标同理(经 __dict 注入失败兜底)。
+    if (state.callbacks.renderAccounts && state.currentAccountsList) state.callbacks.renderAccounts(state.currentAccountsList);
+    if (state.callbacks.updateAggregateQuotaUI) state.callbacks.updateAggregateQuotaUI();
+    if (state.callbacks.updateAnalyzeAccountSelect) state.callbacks.updateAnalyzeAccountSelect();
+    if (state.callbacks.updateRemoteStatus) state.callbacks.updateRemoteStatus();
+    if (state.callbacks.renderLogsTable && state.lastBackendData && state.lastBackendData.logs) state.callbacks.renderLogsTable();
+    if ((state.callbacks as any).refreshRelayUI) (state.callbacks as any).refreshRelayUI();
     refreshOtherGroupSelectI18n();
     refreshNvidiaPreferredSourceI18n();
-    // 测速卡片动态文案(间隔徽章/状态/趋势)与弹窗下拉选项随语言重刷。
     refreshBenchmarkI18n();
 }
 
@@ -480,22 +476,13 @@ export function switchTab(tab: string) {
     if (logsContent) logsContent.classList.toggle('hidden', tab !== 'logs');
     if (pricingContent) pricingContent.classList.toggle('hidden', tab !== 'pricing');
 
-    if (logSearchRow) {
-        logSearchRow.classList.toggle('hidden', tab !== 'logs');
-    }
-    if (tableFooter) {
-        tableFooter.classList.toggle('hidden', tab !== 'logs');
-    }
-    // 「按模型性能统计」条与 logSearchRow/tableFooter 同生命周期: 仅 logs tab 可见。
+    if (logSearchRow) logSearchRow.classList.toggle('hidden', tab !== 'logs');
+    if (tableFooter) tableFooter.classList.toggle('hidden', tab !== 'logs');
     const modelPerfBar = document.getElementById('modelPerfBar');
-    if (modelPerfBar) {
-        modelPerfBar.classList.toggle('hidden', tab !== 'logs');
-    }
-
-    if (tab === 'pricing') {
-        pricingController.fetchPricing();
-    }
-
+    if (modelPerfBar) modelPerfBar.classList.toggle('hidden', tab !== 'logs');
+    const sessionSummaryBar = document.getElementById('sessionSummaryBar');
+    if (sessionSummaryBar) sessionSummaryBar.classList.toggle('hidden', tab !== 'logs');
+    if (tab === 'pricing') pricingController.fetchPricing();
     renderActiveView();
 }
 
@@ -668,9 +655,15 @@ export function initDashboardEvents() {
     hitRateFilter.bindPoolFilterSelect();
     hitRateFilter.renderPoolFilterSelect();
 
-    // 绑定事件委托：全局唯一代理日志表格中“查看”按钮的点击事件，支持 DOM 节点重置
+    // 绑定事件委托：全局唯一代理日志表格中“查看”与“会话筛选”按钮的点击事件
     document.addEventListener('click', (e: Event) => {
         const target = e.target as HTMLElement;
+        const sessionBtn = target.closest('.session-filter-btn') as HTMLButtonElement | null;
+        if (sessionBtn) {
+            const sid = sessionBtn.getAttribute('data-session-id') || '';
+            if (sid) toggleSessionSelection(sid, renderLogsTable);
+            return;
+        }
         const btn = target.closest('.view-details-btn') as HTMLButtonElement | null;
         if (btn) {
             // 优先用渲染时绑定到按钮上的 lite 日志对象开弹窗,绕开「id 需在 state.allRequests 里」
@@ -767,26 +760,15 @@ export function initDashboardEvents() {
         });
     }
 
-    // Collapsible console logs & Float/Dock window handlers
-
-    // ZH / EN Translation clicks
     if (toggleZH) toggleZH.addEventListener('click', () => setLanguage('zh'));
     if (toggleEN) toggleEN.addEventListener('click', () => setLanguage('en'));
-
-    // Light / Dark Theme click
     if (toggleTheme) {
-        toggleTheme.addEventListener('click', () => {
-            const nextTheme = state.currentTheme === 'dark' ? 'light' : 'dark';
-            setTheme(nextTheme);
-        });
+        toggleTheme.addEventListener('click', () => setTheme(state.currentTheme === 'dark' ? 'light' : 'dark'));
     }
-
 
     // IPC listeners from main process
     ipcRenderer.on('state', (event: any, isInterceptMode: boolean) => {
-        if (proxyToggle) {
-            proxyToggle.checked = isInterceptMode;
-        }
+        if (proxyToggle) proxyToggle.checked = isInterceptMode;
         updateStatusLabel();
     });
 
@@ -855,6 +837,9 @@ export function initDashboardEvents() {
         }
         lastStatsUpdatedSig = currentSig;
 
+        if (typeof rev === 'number') {
+            state.statsRev = rev;
+        }
         if (stats) state.statsData = stats;
         if (trends !== undefined && trends !== null) {
             state.trendsData = trends;

@@ -58,9 +58,10 @@ type v1InternalSessionMeta struct {
 	SessionID      any    `json:"sessionId"`
 	Request        *struct {
 		Labels struct {
-			RootCascadeID string `json:"root_cascade_id"`
-			CascadeID     string `json:"cascade_id"`
-			TrajectoryID  string `json:"trajectory_id"`
+			RootCascadeID   string `json:"root_cascade_id"`
+			ParentCascadeID string `json:"parent_cascade_id"`
+			CascadeID       string `json:"cascade_id"`
+			TrajectoryID    string `json:"trajectory_id"`
 		} `json:"labels"`
 		SessionID      any    `json:"sessionId"`
 		ConversationID string `json:"conversationId"`
@@ -296,4 +297,42 @@ func HasSubSessionSuffix(sessionKey string) bool {
 	}
 	_, subSuffix := parseBaseSessionKey(sessionKey)
 	return subSuffix != ""
+}
+
+// ContextKeyForPayload 在保持路由/粘性键 routingSessionKey（按 root_cascade_id 归并保持主子同号）不变的前提下，
+// 为 Antigravity 子代理（含嵌套子孙代理）派生独立的上下文状态键（<routingSessionKey>:sub:<cascade8>），
+// 防止子代理误删主对话压缩锚点或污染主对话 ActivityTracker 活跃度与上下文 Token 记录。
+// 主对话、伴生请求及非 Antigravity 流量均原样返回 routingSessionKey。
+func ContextKeyForPayload(routingSessionKey string, reqBody []byte) string {
+	trimmedKey := strings.TrimSpace(routingSessionKey)
+	if trimmedKey == "" || len(reqBody) == 0 || !HasSubSessionSuffix(trimmedKey) {
+		return trimmedKey
+	}
+	var meta v1InternalSessionMeta
+	if err := json.Unmarshal(reqBody, &meta); err != nil {
+		return trimmedKey
+	}
+	if isCompanionRequestTypeName(meta.RequestType) {
+		return trimmedKey
+	}
+	if meta.RequestID != "" {
+		if _, isComp := parseAntigravityRequestID(meta.RequestID); isComp {
+			return trimmedKey
+		}
+	}
+	if meta.Request == nil {
+		return trimmedKey
+	}
+	cascadeID := strings.TrimSpace(meta.Request.Labels.CascadeID)
+	if cascadeID == "" || isNumericID(cascadeID) {
+		return trimmedKey
+	}
+	ancestorID := strings.TrimSpace(meta.Request.Labels.RootCascadeID)
+	if ancestorID == "" || isNumericID(ancestorID) {
+		ancestorID = strings.TrimSpace(meta.Request.Labels.ParentCascadeID)
+	}
+	if ancestorID == "" || isNumericID(ancestorID) || strings.EqualFold(ancestorID, cascadeID) {
+		return trimmedKey
+	}
+	return trimmedKey + ":sub:" + formatSessionSuffix(cascadeID)
 }

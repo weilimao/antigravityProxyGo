@@ -277,3 +277,87 @@ func TestAntigravity_NoLoginNativeClientUsesStableAgBaseKey(t *testing.T) {
 		t.Fatalf("no-login native Antigravity expected 'ag:aabbccdd', got %q", got)
 	}
 }
+
+func TestContextKeyForPayload_SubagentIsolation(t *testing.T) {
+	routingKey := "acc:ag:cac795c6"
+
+	tests := []struct {
+		name       string
+		routingKey string
+		body       string
+		want       string
+	}{
+		{
+			name:       "main conversation keeps routing key",
+			routingKey: routingKey,
+			body:       `{"requestType":"agent","request":{"labels":{"root_cascade_id":"cac795c6-b272-4b22-afce-c115ba7a19b4","cascade_id":"cac795c6-b272-4b22-afce-c115ba7a19b4"}}}`,
+			want:       "acc:ag:cac795c6",
+		},
+		{
+			name:       "direct subagent gets isolated context key",
+			routingKey: routingKey,
+			body:       `{"requestType":"agent","request":{"labels":{"root_cascade_id":"cac795c6-b272-4b22-afce-c115ba7a19b4","parent_cascade_id":"cac795c6-b272-4b22-afce-c115ba7a19b4","cascade_id":"ee2e7e7d-02a5-4c0e-a120-d65d531b04a1"}}}`,
+			want:       "acc:ag:cac795c6:sub:ee2e7e7d",
+		},
+		{
+			name:       "nested grandchild subagent uses own cascade id",
+			routingKey: routingKey,
+			body:       `{"requestType":"agent","request":{"labels":{"root_cascade_id":"cac795c6-b272-4b22-afce-c115ba7a19b4","parent_cascade_id":"ee2e7e7d-02a5-4c0e-a120-d65d531b04a1","cascade_id":"9999aaaa-1111-2222-3333-444444444444"}}}`,
+			want:       "acc:ag:cac795c6:sub:9999aaaa",
+		},
+		{
+			name:       "subagent with only parent_cascade_id gets isolated",
+			routingKey: routingKey,
+			body:       `{"requestType":"agent","request":{"labels":{"parent_cascade_id":"cac795c6-b272-4b22-afce-c115ba7a19b4","cascade_id":"4e5a2788-5197-48c8-81ec-086890725cc5"}}}`,
+			want:       "acc:ag:cac795c6:sub:4e5a2788",
+		},
+		{
+			name:       "companion request keeps routing key",
+			routingKey: routingKey,
+			body:       `{"requestType":"agent_monitoring","request":{"labels":{"root_cascade_id":"cac795c6-b272-4b22-afce-c115ba7a19b4","cascade_id":"ee2e7e7d-02a5-4c0e-a120-d65d531b04a1"}}}`,
+			want:       "acc:ag:cac795c6",
+		},
+		{
+			name:       "bare companion base key stays unchanged",
+			routingKey: "acc:ag",
+			body:       `{"requestType":"agent","request":{"labels":{"root_cascade_id":"cac795c6-b272-4b22-afce-c115ba7a19b4","cascade_id":"ee2e7e7d-02a5-4c0e-a120-d65d531b04a1"}}}`,
+			want:       "acc:ag",
+		},
+		{
+			name:       "non-antigravity payload keeps routing key",
+			routingKey: "acc:codex:session-123",
+			body:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			want:       "acc:codex:session-123",
+		},
+		{
+			name:       "invalid json keeps routing key",
+			routingKey: routingKey,
+			body:       `{not-json`,
+			want:       "acc:ag:cac795c6",
+		},
+		{
+			name:       "empty body keeps routing key",
+			routingKey: routingKey,
+			body:       ``,
+			want:       "acc:ag:cac795c6",
+		},
+		{
+			name:       "numeric cascade id ignored",
+			routingKey: routingKey,
+			body:       `{"requestType":"agent","request":{"labels":{"root_cascade_id":"cac795c6-b272-4b22-afce-c115ba7a19b4","cascade_id":"-3750763034362895579"}}}`,
+			want:       "acc:ag:cac795c6",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ContextKeyForPayload(tc.routingKey, []byte(tc.body))
+			if got != tc.want {
+				t.Fatalf("ContextKeyForPayload(%q) = %q, want %q", tc.routingKey, got, tc.want)
+			}
+			if tc.want != "acc:ag" && !HasSubSessionSuffix(got) {
+				t.Fatalf("expected HasSubSessionSuffix(%q) == true", got)
+			}
+		})
+	}
+}

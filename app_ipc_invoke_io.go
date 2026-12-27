@@ -207,6 +207,36 @@ func (a *App) handleIOInvokeIPC(channel string, args []interface{}) (string, boo
 				"accounts": accounts,
 			},
 		})
+
+	case "stats:session-summary":
+		// 按会话 ID 批量聚合 request_logs 中的请求次数、消耗金额、总 Token 与缓存命中，
+		// 避免仅依赖前端 150 条内存窗口导致长对话汇总失真；同时严格隔离本地与远端模式。
+		var sessionIDs []string
+		if len(args) > 0 {
+			switch raw := args[0].(type) {
+			case []interface{}:
+				sessionIDs = make([]string, 0, len(raw))
+				for _, item := range raw {
+					if s, ok := item.(string); ok {
+						sessionIDs = append(sessionIDs, s)
+					}
+				}
+			case string:
+				sessionIDs = []string{raw}
+			}
+		}
+		isRemote := a.remoteRelay != nil && a.remoteRelay.GetConfig().Connected
+		remoteUserKey := ""
+		scope := "db_30d"
+		if isRemote {
+			remoteUserKey = a.remoteRelay.GetConfig().UserKey
+			scope = "remote_db"
+		}
+		summaries := db.QuerySessionStats(sessionIDs, isRemote, remoteUserKey)
+		return marshalResponse(map[string]interface{}{
+			"scope":     scope,
+			"summaries": summaries,
+		})
 	}
 
 	return "", false, nil

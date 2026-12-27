@@ -8,6 +8,16 @@
  */
 import state from './dashboardState';
 import { formatDuration, formatDisplayModel } from './dashboardUtils';
+import { formatTokenCount } from './chartRenderer';
+import {
+    isValidSessionId,
+    getSessionSummary,
+    getRowSessionProgress,
+    formatSessionCost,
+    computeCacheHitRate,
+    buildSessionTooltip,
+    buildRowProgressTooltip,
+} from './dashboardSessionStats';
 
 // --- 成对 HIT/MISS 重试行折叠(展示层去重,后端落库不动) ---
 //
@@ -110,6 +120,7 @@ export function mergeRetryRows(logs: any[]): any[] {
         } else {
             const display = { ...pickDisplayLog(group) };
             display.__retryN = group.length;
+            display.__progressLogId = group[0]?.id || '';
             out.push(display);
         }
         i = j;
@@ -130,6 +141,14 @@ export interface LogsRowSlot {
     methodHostCell: HTMLTableCellElement;
     path: HTMLTableCellElement;
     sessionId: HTMLTableCellElement;
+    sessionIdBtn: HTMLButtonElement;
+    sessionEmptyText: HTMLSpanElement;
+    sessionReqsBadge: HTMLSpanElement;
+    sessionCostHitRow: HTMLDivElement;
+    sessionCostText: HTMLSpanElement;
+    sessionHitRateText: HTMLSpanElement;
+    sessionTokensRow: HTMLDivElement;
+    sessionTokensText: HTMLSpanElement;
     modelName: HTMLSpanElement;
     hitModelRow: HTMLDivElement;
     hitModelText: HTMLSpanElement;
@@ -184,7 +203,40 @@ export function buildLogsRowSlot(): LogsRowSlot {
     methodHostCell.appendChild(methodHostDiv);
 
     const path = makeTd('py-3 px-3 text-slate-500 dark:text-slate-400 font-data-mono text-[11px] truncate');
-    const sessionId = makeTd('py-3 px-2 text-slate-400 dark:text-slate-500 font-data-mono text-[11px] truncate');
+    const sessionId = makeTd('py-3 px-2 font-data-mono min-w-0');
+    const sessionWrap = document.createElement('div');
+    sessionWrap.className = 'flex flex-col min-w-0 gap-0.5';
+    const sessionTopRow = document.createElement('div');
+    sessionTopRow.className = 'flex items-center gap-1 min-w-0';
+    const sessionIdBtn = document.createElement('button');
+    sessionIdBtn.type = 'button';
+    sessionIdBtn.className = 'session-filter-btn text-left text-[11px] font-data-mono truncate rounded px-1 -ml-1 transition-colors cursor-pointer';
+    const sessionEmptyText = makeSpan('text-[11px] text-slate-400 dark:text-slate-500');
+    sessionEmptyText.textContent = '-';
+    const sessionReqsBadge = makeSpan('text-[9.5px] font-data-mono text-slate-400 dark:text-slate-500 flex-none');
+    sessionTopRow.appendChild(sessionIdBtn);
+    sessionTopRow.appendChild(sessionEmptyText);
+    sessionTopRow.appendChild(sessionReqsBadge);
+
+    const sessionCostHitRow = document.createElement('div');
+    sessionCostHitRow.className = 'flex items-center gap-1 text-[10px] leading-tight min-w-0 truncate';
+    const sessionCostText = makeSpan('font-bold text-emerald-600 dark:text-emerald-400');
+    const sessionDot = makeSpan('text-slate-300 dark:text-slate-600');
+    sessionDot.textContent = '·';
+    const sessionHitRateText = makeSpan('font-semibold text-purple-600 dark:text-purple-400');
+    sessionCostHitRow.appendChild(sessionCostText);
+    sessionCostHitRow.appendChild(sessionDot);
+    sessionCostHitRow.appendChild(sessionHitRateText);
+
+    const sessionTokensRow = document.createElement('div');
+    sessionTokensRow.className = 'text-[9.5px] text-slate-500 dark:text-slate-400 leading-tight truncate';
+    const sessionTokensText = makeSpan('');
+    sessionTokensRow.appendChild(sessionTokensText);
+
+    sessionWrap.appendChild(sessionTopRow);
+    sessionWrap.appendChild(sessionCostHitRow);
+    sessionWrap.appendChild(sessionTokensRow);
+    sessionId.appendChild(sessionWrap);
 
     const modelCell = makeTd('py-3 px-3 min-w-0');
     const modelDiv = document.createElement('div');
@@ -261,7 +313,7 @@ export function buildLogsRowSlot(): LogsRowSlot {
     tr.appendChild(statusCell);
     tr.appendChild(btnCell);
 
-    return { tr, timestamp, method, host, methodHostCell, path, sessionId, modelName, hitModelRow, hitModelText, reasoningBadge, nvidiaBadge, compactBadge, account, modelCell, inTokens, outTokens, cost, responseTime, duration, hitRate, cacheBadge, httpCode, viewBtn };
+    return { tr, timestamp, method, host, methodHostCell, path, sessionId, sessionIdBtn, sessionEmptyText, sessionReqsBadge, sessionCostHitRow, sessionCostText, sessionHitRateText, sessionTokensRow, sessionTokensText, modelName, hitModelRow, hitModelText, reasoningBadge, nvidiaBadge, compactBadge, account, modelCell, inTokens, outTokens, cost, responseTime, duration, hitRate, cacheBadge, httpCode, viewBtn };
 }
 
 export function updateLogsRowSlot(slot: LogsRowSlot, log: any, dict: any) {
@@ -280,8 +332,63 @@ export function updateLogsRowSlot(slot: LogsRowSlot, log: any, dict: any) {
     slot.path.textContent = log.path || '-';
     slot.path.setAttribute('title', log.path || '');
 
-    slot.sessionId.textContent = log.sessionId || '-';
-    slot.sessionId.setAttribute('title', log.sessionId || '-');
+    if (isValidSessionId(log.sessionId)) {
+        const sid = log.sessionId.trim();
+        const isZh = state.currentLanguage === 'zh';
+        const lang: 'zh' | 'en' = isZh ? 'zh' : 'en';
+        const isSelected = state.selectedSessionId === sid;
+
+        slot.sessionIdBtn.style.display = '';
+        slot.sessionEmptyText.style.display = 'none';
+        slot.sessionIdBtn.textContent = sid;
+        slot.sessionIdBtn.setAttribute('data-session-id', sid);
+        slot.sessionIdBtn.className = isSelected
+            ? 'session-filter-btn text-left text-[11px] font-data-mono truncate rounded px-1 -ml-1 transition-colors cursor-pointer bg-primary/15 text-primary dark:text-primary-fixed-dim font-bold border border-primary/30'
+            : 'session-filter-btn text-left text-[11px] font-data-mono truncate rounded px-1 -ml-1 transition-colors cursor-pointer text-slate-600 dark:text-slate-300 hover:bg-primary/10 hover:text-primary dark:hover:text-primary-fixed-dim';
+
+        const progress = getRowSessionProgress(log);
+        const hitShort = dict.sessionHitShort || (isZh ? '命中' : 'Hit');
+        const cacheShort = dict.sessionCacheShort || (isZh ? '缓' : 'C');
+        if (progress) {
+            const hitRateVal = computeCacheHitRate(progress.cumInTokens, progress.cumCachedTokens).toFixed(1);
+            const cumShort = dict.sessionCumShort || (isZh ? '累' : 'Cum');
+            slot.sessionReqsBadge.style.display = '';
+            slot.sessionReqsBadge.textContent = `#${progress.seqIndex}`;
+            slot.sessionCostHitRow.style.display = 'flex';
+            slot.sessionCostText.textContent = formatSessionCost(progress.cumCost);
+            slot.sessionHitRateText.textContent = `${hitShort} ${hitRateVal}%`;
+            slot.sessionTokensRow.style.display = '';
+            slot.sessionTokensText.textContent = `${cumShort} ${formatTokenCount(progress.cumTotalTokens, { lang })} · ${cacheShort} ${formatTokenCount(progress.cumCachedTokens, { lang })}`;
+            slot.sessionId.setAttribute('title', buildRowProgressTooltip(progress, isZh));
+        } else {
+            const summary = getSessionSummary(sid);
+            if (summary) {
+                const hitRateVal = computeCacheHitRate(summary.inTokens, summary.cachedTokens).toFixed(1);
+                const totalShort = dict.sessionTotalShort || (isZh ? '总' : 'Tot');
+                slot.sessionReqsBadge.style.display = '';
+                slot.sessionReqsBadge.textContent = `×${summary.requestCount}`;
+                slot.sessionCostHitRow.style.display = 'flex';
+                slot.sessionCostText.textContent = formatSessionCost(summary.totalCost);
+                slot.sessionHitRateText.textContent = `${hitShort} ${hitRateVal}%`;
+                slot.sessionTokensRow.style.display = '';
+                slot.sessionTokensText.textContent = `${totalShort} ${formatTokenCount(summary.totalTokens, { lang })} · ${cacheShort} ${formatTokenCount(summary.cachedTokens, { lang })}`;
+                slot.sessionId.setAttribute('title', buildSessionTooltip(summary, isZh));
+            } else {
+                slot.sessionReqsBadge.style.display = 'none';
+                slot.sessionCostHitRow.style.display = 'none';
+                slot.sessionTokensRow.style.display = 'none';
+                slot.sessionId.setAttribute('title', sid);
+            }
+        }
+    } else {
+        slot.sessionIdBtn.style.display = 'none';
+        slot.sessionIdBtn.removeAttribute('data-session-id');
+        slot.sessionEmptyText.style.display = '';
+        slot.sessionReqsBadge.style.display = 'none';
+        slot.sessionCostHitRow.style.display = 'none';
+        slot.sessionTokensRow.style.display = 'none';
+        slot.sessionId.setAttribute('title', '-');
+    }
 
     slot.modelName.textContent = log.model || '-';
 

@@ -1,0 +1,287 @@
+/* markdown.css: 专用于 .md-render-body 容器的浅色/深色双主题 Markdown 富文本排版样式 */
+
+.md-render-body {
+    line-height: 1.65;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+}
+
+.md-render-body > :first-child {
+    margin-top: 0 !important;
+}
+
+.md-render-body > :last-child {
+    margin-bottom: 0 !important;
+}
+
+/* 标题层级 */
+.md-render-body h1,
+.md-render-body h2,
+.md-render-body h3,
+.md-render-body h4,
+.md-render-body h5,
+.md-render-body h6 {
+    font-weight: 700;
+    line-height: 1.35;
+    color: #0f172a;
+    margin-top: 0.9em;
+    margin-bottom: 0.45em;
+}
+
+.dark .md-render-body h1,
+.dark .md-render-body h2,
+.dark .md-render-body h3,
+.dark .md-render-body h4,
+.dark .md-render-body h5,
+.dark .md-render-body h6 {
+    color: #f8fafc;
+}
+
+.md-render-body h1 {
+    font-size: 1.25em;
+    padding-bottom: 0.3em;
+    border-bottom: 1px solid rgba(207, 194, 214, 0.45);
+}
+
+.md-render-body h2 {
+    font-size: 1.14em;
+    padding-bottom: 0.25em;
+    border-bottom: 1px solid rgba(207, 194, 214, 0.35);
+}
+
+.md-render-body h3 {
+    font-size: 1.06em;
+}
+
+.md-render-body h4,
+.md-render-body h5,
+.md-render-body h6 {
+    font-size: 1em;
+}
+
+.dark .md-render-body h1,
+.dark .md-render-body h2 {
+    border-bottom-color: rgba(255, 255, 255, 0.12);
+}
+
+/* 段落 */
+.md-render-body p {
+    margin-top: 0;
+    margin-bottom: 0.6em;
+}
+
+/* 列表与多级嵌套列表 */
+.md-render-body ul,
+.md-render-body ol {
+    margin-top: 0.35em;
+    margin-bottom: 0.65em;
+    padding-left: 1.35em;
+}
+
+.md-render-body ul {
+    list-style-type: disc;
+}
+
+.md-render-body ul ul {
+    list-style-type: circle;
+    margin-top: 0.3em;
+    margin-bottom: 0.35em;
+}
+
+.md-render-body ul ul ul {
+    list-style-type: square;
+}
+
+.md-render-body ol {
+    list-style-type: decimal;
+}
+
+.md-render-body ol ol {
+    margin-top: 0.3em;
+    margin-bottom: 0.35em;
+}
+
+.md-render-body li {
+    margin-bottom: 0.35em;
+}
+
+.md-render-body li:last-child {
+    margin-bottom: 0;
+}
+
+.md-render-body li.md-task-item {
+    list-style-type: none;
+    margin-left: -1.1em;
+}
+
+.md-render-body .md-task-checkbox {
+    margin-right: 0.45em;
+    vertical-align: middle;
+    accent-color: #8127cf;
+}
+
+/* 强调与删除线 */
+.md-render-body strong {
+    font-weight: 700;
+    color: #0f172a;
+}
+
+.dark .md-render-body strong {
+    color: #f1f5f9;
+}
+
+.md-render-body em {
+    font-style: italic;
+}
+
+.md-render-body del {
+    text-decoration: line-through;
+    opacity: 0.72;
+}
+
+/* 行内代码 */
+.md-render-body code {
+    font-family: 'JetBrains Mono', Consolas, Monaco, monospace;
+    font-size: 0.92em;
+    padding: 0.1em 0.38em;
+    border-radius: 0.3rem;
+    background-color: rgba(129, 39, 207, 0.08);
+    color: #6b21a8;
+    border: 1px solid rgba(129, 39, 207, 0.14);
+    word-break: break-word;
+}
+
+.dark .md-render-body code {
+    background-color: rgba(168, 85, 247, 0.15);
+    color: #e9d5ff;
+    border-color: rgba(168, 85, 247, 0.22);
+}
+
+/* 代码块 */
+.md-render-body pre {
+    margin: 0.6em 0;
+    padding: 0.75em 0.9em;
+    border-radius: 0.5rem;
+    background-color: #1e293b;
+    color: #e2e8f0;
+    overflow-x: auto;
+    border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.dark .md-render-body pre {
+    background-color: rgba(11, 14, 23, 0.85);
+    border-color: rgba(255, 255, 255, 0.08);
+}
+
+.md-render-body pre code {
+    display: block;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font-size: 0.92em;
+    line-height: 1.55;
+    white-space: pre;
+    word-break: normal;
+}
+
+/* 引用块 */
+.md-render-body blockquote {
+    margin: 0.6em 0;
+    padding: 0.45em 0.85em;
+    border-left: 3px solid #8127cf;
+    background-color: rgba(129, 39, 207, 0.05);
+    color: #475569;
+    border-radius: 0 0.375rem 0.375rem 0;
+}
+
+.dark .md-render-body blockquote {
+    border-left-color: #a855f7;
+    background-color: rgba(168, 85, 247, 0.1);
+    color: #cbd5e1;
+}
+
+/* 分隔线 */
+.md-render-body hr {
+    margin: 0.85em 0;
+    border: 0;
+    border-top: 1px solid rgba(207, 194, 214, 0.55);
+}
+
+.dark .md-render-body hr {
+    border-top-color: rgba(255, 255, 255, 0.12);
+}
+
+/* 链接 */
+.md-render-body a {
+    color: #8127cf;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+    transition: color 0.15s ease;
+}
+
+.md-render-body a:hover {
+    color: #6900b3;
+}
+
+.dark .md-render-body a {
+    color: #ddb7ff;
+}
+
+.dark .md-render-body a:hover {
+    color: #f0dbff;
+}
+
+/* 表格 */
+.md-render-body .md-table-wrap {
+    margin: 0.6em 0;
+    overflow-x: auto;
+    border-radius: 0.5rem;
+    border: 1px solid rgba(207, 194, 214, 0.45);
+}
+
+.dark .md-render-body .md-table-wrap {
+    border-color: rgba(255, 255, 255, 0.12);
+}
+
+.md-render-body table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.95em;
+}
+
+.md-render-body th,
+.md-render-body td {
+    padding: 0.4em 0.65em;
+    border-bottom: 1px solid rgba(207, 194, 214, 0.35);
+    text-align: left;
+}
+
+.md-render-body th {
+    font-weight: 600;
+    background-color: rgba(148, 163, 184, 0.1);
+    color: #0f172a;
+}
+
+.dark .md-render-body th {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #f1f5f9;
+}
+
+.dark .md-render-body th,
+.dark .md-render-body td {
+    border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+.md-render-body tbody tr:last-child td {
+    border-bottom: none;
+}
+
+/* 图片 */
+.md-render-body img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 0.5rem;
+    margin: 0.4em 0;
+}

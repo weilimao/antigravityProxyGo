@@ -366,6 +366,9 @@ type Manager struct {
 	activeChannel      string
 	currentIndex       int
 	errorCounts        map[string]int // accountId -> error count
+	// categoryQuotas 记录各账号最近一次配额刷新中各模型家族(gemini/claude/argon/nvidia)的最小剩余比例 [0, 1]，
+	// 纯内存缓存不落盘，供代理层号池聚合配额投影消除单号低残值导致的配额倒挂。
+	categoryQuotas     map[string]map[string]float64
 	refreshLocks       sync.Map       // accountId -> *sync.Mutex (Double-Checked Locking)
 	cooldownTicker     *time.Ticker
 	cooldownStop       chan struct{}

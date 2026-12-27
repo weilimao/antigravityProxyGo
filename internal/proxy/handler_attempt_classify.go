@@ -106,7 +106,7 @@ func (sc *serveContext) classifyResponse(attemptIndex int, ro *routeOutcome, fo 
 		} else {
 			sc.h.logFn("⚠️ Intercepted 429 from Google Quota API. Mocking 200 OK to prevent IDE infinite loop.")
 		}
-		mockBytes := buildRetrieveUserQuotaMockResponse(ro.targetPath, unlocked)
+		mockBytes := sc.h.buildPoolAwareRetrieveUserQuotaMockResponse(ro.targetPath)
 		headersCopy := cloneHeaderMap(headers)
 		stripContentEncoding(http.Header(headersCopy))
 		headersCopy["Content-Length"] = []string{strconv.Itoa(len(mockBytes))}

@@ -19,6 +19,8 @@ export interface DashboardState {
     currentPoolFilter: string;
     allRequests: any[];
     searchQuery: string;
+    selectedSessionId: string;
+    statsRev: number;
     logStatusFilter: 'all' | 'success' | 'error' | 'hit' | 'miss';
     currentRange: string;
     customStartDate: number | null;
@@ -117,6 +119,8 @@ const state: DashboardState = {
     currentPoolFilter: 'antigravity',
     allRequests: [],
     searchQuery: '',
+    selectedSessionId: '',
+    statsRev: 0,
     logStatusFilter: 'all',
     currentRange: '24h',
     customStartDate: null,

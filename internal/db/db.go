@@ -113,6 +113,7 @@ func runMigrations(db *sql.DB, dataDir string) error {
 		`CREATE INDEX IF NOT EXISTS idx_req_logs_user_mode ON request_logs(user_id, mode);`,
 		`CREATE INDEX IF NOT EXISTS idx_req_logs_user_timestamp ON request_logs(user_id, timestamp);`,
 		`CREATE INDEX IF NOT EXISTS idx_req_logs_timestamp ON request_logs(timestamp);`,
+		`CREATE INDEX IF NOT EXISTS idx_req_logs_session_mode ON request_logs(session_id, mode);`,
 		`CREATE TABLE IF NOT EXISTS user_hourly_trends (
 			user_id TEXT NOT NULL,
 			hour_bucket TEXT NOT NULL,

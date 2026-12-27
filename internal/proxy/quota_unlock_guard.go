@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -111,7 +112,86 @@ func (h *ProxyHandler) pickHealthyPoolAccountForModelsFetch() *account.Account {
 	return nil
 }
 
-// unlockQuotaResponseIfNeeded 对 200 OK 的模型列表与配额汇总响应执行号池可用性感知解锁。
+func roundQuotaFraction(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return math.Round(v*1e6) / 1e6
+}
+
+// inferQuotaProbeModelFromLabels 按模型家族优先级从显示名/ID 标签推断用于查询号池状态的探针模型。
+// 必须先判断 argon 再判断 gemini，避免 "Gemini 4 Argon" 被误归入常规 gemini 家族。
+func inferQuotaProbeModelFromLabels(labels ...string) string {
+	for _, raw := range labels {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "argon") {
+			return "gemini-4-argon-medium"
+		}
+		if strings.Contains(s, "claude") || strings.Contains(s, "gpt") {
+			return "claude-opus-4-5"
+		}
+		if strings.Contains(s, "gemini") {
+			return "gemini-3.5-flash"
+		}
+	}
+	return ""
+}
+
+// resolvePoolQuotaState 解析指定模型（或空串表示全局家族汇总）在当前代理模式下的聚合配额状态。
+func (h *ProxyHandler) resolvePoolQuotaState(modelID string) account.PoolQuotaState {
+	if h == nil {
+		return account.PoolQuotaState{}
+	}
+	if h.isRemoteRelayActive() {
+		return account.PoolQuotaState{RemainingFraction: 1.0, HasHealthy: true}
+	}
+	if h.accountMgr == nil || !h.accountMgr.IsPoolModeForActiveChannel() {
+		return account.PoolQuotaState{}
+	}
+	channel := h.getGoogleChannel()
+	if strings.TrimSpace(modelID) != "" {
+		return h.accountMgr.GetPoolQuotaState(channel, modelID)
+	}
+	// modelID 为空：聚合各主流家族；任一家族健康即返回最大剩余比例，全部长耗尽时标记 LongTermExhausted。
+	var bestHealthy float64
+	hasHealthy := false
+	allLongExhausted := true
+	for _, probe := range []string{"gemini-3.5-flash", "claude-opus-4-5", "gemini-4-argon-medium"} {
+		st := h.accountMgr.GetPoolQuotaState(channel, probe)
+		if st.HasHealthy {
+			hasHealthy = true
+			if st.RemainingFraction > bestHealthy {
+				bestHealthy = st.RemainingFraction
+			}
+		}
+		if !st.LongTermExhausted {
+			allLongExhausted = false
+		}
+	}
+	if hasHealthy {
+		return account.PoolQuotaState{
+			RemainingFraction: roundQuotaFraction(bestHealthy),
+			HasHealthy:        true,
+		}
+	}
+	return account.PoolQuotaState{
+		RemainingFraction: 0,
+		HasHealthy:        false,
+		LongTermExhausted: allLongExhausted,
+	}
+}
+
+// unlockQuotaResponseIfNeeded 对 200 OK 的模型列表与配额汇总响应执行号池可用性感知投影，
+// 消除单号低残值（如 6%）与归零模型解锁（100%）并存导致的配额倒挂。
 // 返回更新后的 (body, headers, changed)。未命中或无需改写时零分配原样返回。
 func (h *ProxyHandler) unlockQuotaResponseIfNeeded(targetHost, targetPath string, status int, headers map[string][]string, body []byte) ([]byte, map[string][]string, bool) {
 	if h == nil || status != http.StatusOK || len(body) == 0 {
@@ -135,7 +215,7 @@ func (h *ProxyHandler) unlockQuotaResponseIfNeeded(targetHost, targetPath string
 		unlocked += h.unlockAvailableModelsMap(payload)
 	}
 	if isRetrieveUserQuotaPath(targetPath) || isAICodeQuotaStatusPath(targetHost, targetPath) {
-		unlocked += unlockQuotaBucketsPayload(payload)
+		unlocked += h.unlockQuotaBucketsPayload(payload, "")
 	}
 	if unlocked == 0 {
 		return body, headers, false
@@ -152,7 +232,7 @@ func (h *ProxyHandler) unlockQuotaResponseIfNeeded(targetHost, targetPath string
 	newHeaders["Content-Length"] = []string{strconv.Itoa(len(encoded))}
 
 	if h.logFn != nil {
-		h.logFn(fmt.Sprintf("🔓 [号池配额解锁] 检测到客户端当前账号部分模型/配额桶归零，已依据后台号池可用状态解锁 (%s, 解锁项: %d)", targetPath, unlocked))
+		h.logFn(fmt.Sprintf("🔓 [号池配额同步] 已依据后台号池真实可用状态同步模型/配额桶比例 (%s, 同步项: %d)", targetPath, unlocked))
 	}
 	return encoded, newHeaders, true
 }
@@ -174,23 +254,32 @@ func (h *ProxyHandler) unlockAvailableModelsMap(payload map[string]interface{}) 
 		}
 		rem, hasRem := parseJSONFloatValue(qi["remainingFraction"])
 		_, hasReset := qi["resetTime"]
-		// proto3 JSON 序列化会省略默认零值 remainingFraction，仅保留 resetTime；两种形式均会触发前端 pTb 锁定。
-		if (hasRem && rem > 0) || (!hasRem && !hasReset) {
+		state := h.resolvePoolQuotaState(modelID)
+		if state.HasHealthy {
+			target := roundQuotaFraction(state.RemainingFraction)
+			// proto3 JSON 序列化会省略默认零值 remainingFraction，仅保留 resetTime；同时覆盖非零低残值防倒挂。
+			if (!hasRem && hasReset) || (hasRem && math.Abs(rem-target) > 1e-6) {
+				qi["remainingFraction"] = target
+				unlocked++
+			}
 			continue
 		}
-		if !h.canUnlockClientQuota(modelID) {
-			continue
+		if state.LongTermExhausted {
+			// 全池长周期耗尽时，压低未使用的登录号非零残值，防止蜂群误判仍可切换。
+			if hasRem && rem > 0 {
+				qi["remainingFraction"] = 0.0
+				unlocked++
+			}
 		}
-		qi["remainingFraction"] = 1.0
-		unlocked++
+		// 仅短时瞬态冷却（<=60s）时保持原值不动，防 UI 误锁亦不虚报。
 	}
 	return unlocked
 }
 
-func unlockQuotaBucketsPayload(payload map[string]interface{}) int {
+func (h *ProxyHandler) unlockQuotaBucketsPayload(payload map[string]interface{}, parentHint string) int {
 	unlocked := 0
 	if buckets, ok := payload["buckets"].([]interface{}); ok {
-		unlocked += unlockBucketSlice(buckets)
+		unlocked += h.unlockBucketSlice(buckets, parentHint)
 	}
 	if groups, ok := payload["groups"].([]interface{}); ok {
 		for _, g := range groups {
@@ -198,8 +287,9 @@ func unlockQuotaBucketsPayload(payload map[string]interface{}) int {
 			if !ok {
 				continue
 			}
+			groupName, _ := gMap["displayName"].(string)
 			if buckets, ok := gMap["buckets"].([]interface{}); ok {
-				unlocked += unlockBucketSlice(buckets)
+				unlocked += h.unlockBucketSlice(buckets, groupName)
 			}
 		}
 	}
@@ -209,38 +299,124 @@ func unlockQuotaBucketsPayload(payload map[string]interface{}) int {
 			if !ok {
 				continue
 			}
-			if used, hasUsed := parseJSONFloatValue(sMap["usedFraction"]); hasUsed && used >= 0.999 {
-				sMap["usedFraction"] = 0.0
+			modelLabel, _ := sMap["model"].(string)
+			probeModel := inferQuotaProbeModelFromLabels(modelLabel, parentHint)
+			state := h.resolvePoolQuotaState(probeModel)
+			used, hasUsed := parseJSONFloatValue(sMap["usedFraction"])
+			if !hasUsed {
+				continue
+			}
+			if state.HasHealthy {
+				targetUsed := roundQuotaFraction(1.0 - state.RemainingFraction)
+				if math.Abs(used-targetUsed) > 1e-6 {
+					sMap["usedFraction"] = targetUsed
+					unlocked++
+				}
+			} else if state.LongTermExhausted && used < 0.999 {
+				sMap["usedFraction"] = 1.0
 				unlocked++
 			}
 		}
 	}
 	if summaryObj, ok := payload["summary"].(map[string]interface{}); ok {
-		unlocked += unlockQuotaBucketsPayload(summaryObj)
+		unlocked += h.unlockQuotaBucketsPayload(summaryObj, parentHint)
 	}
 	return unlocked
 }
 
-func unlockBucketSlice(buckets []interface{}) int {
+func (h *ProxyHandler) unlockBucketSlice(buckets []interface{}, groupHint string) int {
 	unlocked := 0
 	for _, b := range buckets {
 		bMap, ok := b.(map[string]interface{})
 		if !ok {
 			continue
 		}
+		modelID, _ := bMap["modelId"].(string)
+		displayName, _ := bMap["displayName"].(string)
+		bucketID, _ := bMap["bucketId"].(string)
+		probeModel := inferQuotaProbeModelFromLabels(modelID, groupHint, displayName, bucketID)
+		state := h.resolvePoolQuotaState(probeModel)
+
 		rem, hasRem := parseJSONFloatValue(bMap["remainingFraction"])
 		_, hasReset := bMap["resetTime"]
 		disabled, _ := bMap["disabled"].(bool)
-		if (hasRem && rem > 0) || (!hasRem && !hasReset && !disabled) {
+
+		if state.HasHealthy {
+			target := roundQuotaFraction(state.RemainingFraction)
+			if disabled {
+				delete(bMap, "disabled")
+				unlocked++
+			}
+			if (!hasRem && (hasReset || disabled)) || (hasRem && math.Abs(rem-target) > 1e-6) {
+				bMap["remainingFraction"] = target
+				unlocked++
+			}
 			continue
 		}
-		bMap["remainingFraction"] = 1.0
-		if disabled {
-			delete(bMap, "disabled")
+		if state.LongTermExhausted {
+			if hasRem && rem > 0 {
+				bMap["remainingFraction"] = 0.0
+				unlocked++
+			}
 		}
-		unlocked++
 	}
 	return unlocked
+}
+
+// buildPoolAwareRetrieveUserQuotaMockResponse 在 retrieveUserQuota* 触发上游 429 兜底时，
+// 按 Gemini / Claude 家族真实号池聚合余量分别填充对应分组与摘要，避免跨族虚报 100%。
+func (h *ProxyHandler) buildPoolAwareRetrieveUserQuotaMockResponse(targetPath string) []byte {
+	if !h.canUnlockClientQuota("") {
+		return buildRetrieveUserQuotaMockResponse(targetPath, false)
+	}
+	if h.isRemoteRelayActive() {
+		return buildRetrieveUserQuotaMockResponse(targetPath, true)
+	}
+	geminiState := h.resolvePoolQuotaState("gemini-3.5-flash")
+	claudeState := h.resolvePoolQuotaState("claude-opus-4-5")
+
+	geminiRem := 0.0
+	if geminiState.HasHealthy {
+		geminiRem = roundQuotaFraction(geminiState.RemainingFraction)
+	}
+	claudeRem := 0.0
+	if claudeState.HasHealthy {
+		claudeRem = roundQuotaFraction(claudeState.RemainingFraction)
+	}
+	geminiUsed := roundQuotaFraction(1.0 - geminiRem)
+	claudeUsed := roundQuotaFraction(1.0 - claudeRem)
+
+	resp := map[string]interface{}{
+		"quotaSummaries": []interface{}{
+			map[string]interface{}{"model": "Gemini Weekly Quota", "usedFraction": geminiUsed},
+			map[string]interface{}{"model": "Gemini 5-Hour Quota", "usedFraction": geminiUsed},
+			map[string]interface{}{"model": "Claude Weekly Quota", "usedFraction": claudeUsed},
+			map[string]interface{}{"model": "Claude 5-Hour Quota", "usedFraction": claudeUsed},
+		},
+		"groups": []interface{}{
+			map[string]interface{}{
+				"displayName": "Gemini Models",
+				"buckets": []interface{}{
+					map[string]interface{}{"displayName": "Weekly Limit", "remainingFraction": geminiRem},
+					map[string]interface{}{"displayName": "Five Hour Limit", "remainingFraction": geminiRem},
+				},
+			},
+			map[string]interface{}{
+				"displayName": "Claude and GPT models",
+				"buckets": []interface{}{
+					map[string]interface{}{"displayName": "Weekly Limit", "remainingFraction": claudeRem},
+					map[string]interface{}{"displayName": "Five Hour Limit", "remainingFraction": claudeRem},
+				},
+			},
+		},
+	}
+	if isRetrieveUserQuotaSummaryPath(targetPath) {
+		resp["buckets"] = []interface{}{}
+		resp["modelAvailabilities"] = map[string]interface{}{}
+		resp["bankedResets"] = []interface{}{}
+	}
+	data, _ := json.Marshal(resp)
+	return data
 }
 
 // buildRetrieveUserQuotaMockResponse 构造 retrieveUserQuota / retrieveUserQuotaSummary 的 200 Mock JSON。

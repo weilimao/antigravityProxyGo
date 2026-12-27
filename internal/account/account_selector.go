@@ -350,6 +350,7 @@ func (m *Manager) ClearAccountCooldown(id string) bool {
 	acc.UnsupportedModels = nil
 	acc.CooldownUntil = 0
 	acc.NoQuota = false
+	m.clearAccountCategoryQuotasLocked(id)
 	m.Unlock()
 
 	if !hadCooldown {
@@ -497,12 +498,20 @@ func (m *Manager) UpdateAccountCooldownFromQuota(id string, buckets []QuotaBucke
 	}
 
 	hasArgonBucket := false
+	catMinFrac := make(map[string]float64)
 	for _, b := range buckets {
 		category := classifyBucket(b)
 		if category == "argon" {
 			hasArgonBucket = true
 		}
 		isExhausted := b.RemainingFraction == 0 || b.RemainPercent == 0
+		frac := clampQuotaFraction(b.RemainingFraction)
+		if isExhausted {
+			frac = 0.0
+		}
+		if cur, ok := catMinFrac[category]; !ok || frac < cur {
+			catMinFrac[category] = frac
+		}
 		if !isExhausted {
 			continue
 		}
@@ -545,6 +554,8 @@ func (m *Manager) UpdateAccountCooldownFromQuota(id string, buckets []QuotaBucke
 	if acc == nil {
 		return false
 	}
+
+	m.recordCategoryQuotasLocked(id, catMinFrac)
 
 	if acc.Cooldowns == nil {
 		acc.Cooldowns = make(map[string]int64)

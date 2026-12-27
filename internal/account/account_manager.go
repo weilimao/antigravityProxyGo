@@ -31,9 +31,10 @@ func NewManager() *Manager {
 	return &Manager{
 		accounts:      make([]*Account, 0),
 		twofaAccounts: make([]*Account, 0),
-		activeChannel: "antigravity",
-		errorCounts:   make(map[string]int),
-		concurrency:   NewConcurrency(),
+		activeChannel:  "antigravity",
+		errorCounts:    make(map[string]int),
+		categoryQuotas: make(map[string]map[string]float64),
+		concurrency:    NewConcurrency(),
 		idEpoch:       randEpochSeed(),
 	}
 }
@@ -383,6 +384,7 @@ func (m *Manager) RemoveAccount(id string) {
 		newAccounts = append(newAccounts, a)
 	}
 	m.accounts = newAccounts
+	m.clearAccountCategoryQuotasLocked(id)
 	if m.currentIndex >= len(m.accounts) {
 		m.currentIndex = 0
 	}

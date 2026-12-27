@@ -1,6 +1,7 @@
-import { ipcRenderer } from '../shared/ipc';
+import { ipcRenderer, shell } from '../shared/ipc';
 import state from './dashboardState';
 import translations from '../shared/i18n';
+import { bindMarkdownExternalLinks, renderMarkdownToSafeHtml } from '../shared/markdownRenderer';
 
 let lblCurrentVersion: HTMLElement | null = null;
 let btnCheckUpdate: HTMLButtonElement | null = null;
@@ -122,6 +123,23 @@ function hideModal() {
     }
 }
 
+function renderReleaseNotes(
+    container: HTMLElement,
+    changelogEl: HTMLElement,
+    rawNotes: unknown
+) {
+    bindMarkdownExternalLinks(changelogEl, (url) => shell.openExternal(url));
+    const notesText = typeof rawNotes === 'string' ? rawNotes.trim() : '';
+    const renderedHtml = notesText ? renderMarkdownToSafeHtml(notesText) : '';
+    if (!renderedHtml) {
+        container.classList.add('hidden');
+        changelogEl.innerHTML = '';
+        return;
+    }
+    container.classList.remove('hidden');
+    changelogEl.innerHTML = renderedHtml;
+}
+
 export function setUpdaterUIState(uiState: string, info: any = {}) {
     updaterState = uiState;
     const dict = translations[state.currentLanguage] || {};
@@ -153,6 +171,8 @@ export function setUpdaterUIState(uiState: string, info: any = {}) {
 
     // Reset default visibility/states
     updateModalChangelogContainer.classList.add('hidden');
+    updateModalChangelog.innerHTML = '';
+    bindMarkdownExternalLinks(updateModalChangelog, (url) => shell.openExternal(url));
     updateModalProgressContainer.classList.add('hidden');
     updateModalActions.classList.add('hidden');
     btnUpdateModalCancel.classList.remove('hidden');
@@ -188,10 +208,7 @@ export function setUpdaterUIState(uiState: string, info: any = {}) {
         updateModalStatusTitle.textContent = `${dict.updateAvailable || '发现新版本可用！'} (${formatVersion(info.latestVersion)})`;
         updateModalStatusMsg.textContent = `${dict.currentVersionLabel || '当前版本'}: ${formatVersion(info.currentVersion)}`;
         
-        if (info.releaseNotes) {
-            updateModalChangelogContainer.classList.remove('hidden');
-            updateModalChangelog.textContent = info.releaseNotes;
-        }
+        renderReleaseNotes(updateModalChangelogContainer, updateModalChangelog, info.releaseNotes);
 
         updateModalActions.classList.remove('hidden');
         btnUpdateModalConfirm.textContent = dict.btnUpdateNow || '立即更新';
@@ -283,10 +300,7 @@ export function setUpdaterUIState(uiState: string, info: any = {}) {
             ? `${dict.readyVersionLabel || '就绪版本'}: ${readyVer}`
             : '';
 
-        if (info.releaseNotes) {
-            updateModalChangelogContainer.classList.remove('hidden');
-            updateModalChangelog.textContent = info.releaseNotes;
-        }
+        renderReleaseNotes(updateModalChangelogContainer, updateModalChangelog, info.releaseNotes);
         
         updateModalActions.classList.remove('hidden');
         btnUpdateModalConfirm.textContent = dict.btnRestartNow || '立即重启';
@@ -373,6 +387,8 @@ export async function initAboutPanelEvents() {
 
 export function initUpdaterEvents(options?: { skipStartupAutoCheck?: boolean }) {
     updateModalCloseBtn = document.getElementById('updateModalCloseBtn');
+    updateModalChangelog = document.getElementById('updateModalChangelog');
+    bindMarkdownExternalLinks(updateModalChangelog, (url) => shell.openExternal(url));
     if (updateModalCloseBtn && !(updateModalCloseBtn as any)._updaterCloseBound) {
         (updateModalCloseBtn as any)._updaterCloseBound = true;
         updateModalCloseBtn.addEventListener('click', () => {

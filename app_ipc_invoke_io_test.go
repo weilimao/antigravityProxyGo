@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,5 +117,73 @@ func TestApp_UsageGetIPC(t *testing.T) {
 	}
 	if !strings.Contains(res, `"accounts"`) {
 		t.Fatalf("expected accounts key in usage:get response, got %s", res)
+	}
+}
+
+func TestIOInvokeIPC_SessionSummary(t *testing.T) {
+	tempDir := t.TempDir()
+	if err := db.InitDB(tempDir); err != nil {
+		t.Fatalf("初始化测试数据库失败: %v", err)
+	}
+	defer func() {
+		db.CloseDB()
+		db.GlobalDB = nil
+	}()
+
+	now := time.Now().Format(time.RFC3339)
+	logs := []*db.RequestLog{
+		{
+			ReqID: "ipc-s-1", Timestamp: now, Mode: "local", UserID: "u@example.com",
+			ModelName: "gemini-4-neon", InTokens: 10000, OutTokens: 500, CachedTokens: 8000,
+			Cost: 0.02, InputCost: 0.01, OutputCost: 0.005, CachedCost: 0.005,
+			StatusCode: 200, SessionID: "acc:ag:ipc11111", CacheStatus: "HIT",
+		},
+		{
+			ReqID: "ipc-s-2", Timestamp: now, Mode: "local", UserID: "u@example.com",
+			ModelName: "gemini-4-neon", InTokens: 20000, OutTokens: 1000, CachedTokens: 15000,
+			Cost: 0.03, InputCost: 0.015, OutputCost: 0.005, CachedCost: 0.01,
+			StatusCode: 200, SessionID: "acc:ag:ipc11111", CacheStatus: "HIT",
+		},
+	}
+	for _, l := range logs {
+		if err := db.InsertRequestLog(l); err != nil {
+			t.Fatalf("InsertRequestLog(%s) failed: %v", l.ReqID, err)
+		}
+	}
+
+	app := &App{}
+	rawRes, handled, err := app.handleIOInvokeIPC("stats:session-summary", []interface{}{[]interface{}{"acc:ag:ipc11111", "acc:ag:none"}})
+	if err != nil {
+		t.Fatalf("stats:session-summary returned error: %v", err)
+	}
+	if !handled {
+		t.Fatalf("expected stats:session-summary to be handled")
+	}
+
+	var parsed struct {
+		Scope     string                             `json:"scope"`
+		Summaries map[string]*db.SessionStatsSummary `json:"summaries"`
+	}
+	if err := json.Unmarshal([]byte(rawRes), &parsed); err != nil {
+		t.Fatalf("unmarshal response failed: %v (raw=%s)", err, rawRes)
+	}
+	if parsed.Scope != "db_30d" {
+		t.Errorf("expected scope db_30d, got %s", parsed.Scope)
+	}
+	s := parsed.Summaries["acc:ag:ipc11111"]
+	if s == nil {
+		t.Fatalf("missing session summary in response: %+v", parsed)
+	}
+	if s.RequestCount != 2 || s.TotalTokens != 31500 || s.CachedTokens != 23000 || s.TotalCost != 0.05 {
+		t.Errorf("session summary mismatch: %+v", s)
+	}
+
+	// 空入参边界保护
+	emptyRes, handledEmpty, errEmpty := app.handleIOInvokeIPC("stats:session-summary", nil)
+	if errEmpty != nil || !handledEmpty {
+		t.Fatalf("empty stats:session-summary failed: handled=%v err=%v", handledEmpty, errEmpty)
+	}
+	if !strings.Contains(emptyRes, `"summaries":{}`) {
+		t.Errorf("expected empty summaries object, got %s", emptyRes)
 	}
 }

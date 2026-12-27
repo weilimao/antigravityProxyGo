@@ -116,15 +116,15 @@ func TestUnlockFetchAvailableModels_PoolVsDirect(t *testing.T) {
 	if parsed.Models["claude-opus-4-5"].QuotaInfo.RemainingFraction != 1.0 {
 		t.Fatalf("expected omitted remainingFraction with future resetTime unlocked to 1.0, got %v", parsed.Models["claude-opus-4-5"].QuotaInfo.RemainingFraction)
 	}
-	if parsed.Models["gemini-2.5-pro"].QuotaInfo.RemainingFraction != 0.75 {
-		t.Fatalf("expected non-zero model quota 0.75 preserved, got %v", parsed.Models["gemini-2.5-pro"].QuotaInfo.RemainingFraction)
+	if parsed.Models["gemini-2.5-pro"].QuotaInfo.RemainingFraction != 1.0 {
+		t.Fatalf("expected gemini-2.5-pro normalized to healthy pool fraction 1.0 to avoid inversion, got %v", parsed.Models["gemini-2.5-pro"].QuotaInfo.RemainingFraction)
 	}
 
-	// 2. 模型全部仍有额度时不做改写（零开销原样返回）
-	allOk := []byte(`{"models":{"gemini-2.5-pro":{"quotaInfo":{"remainingFraction":0.6}}}}`)
+	// 2. 模型全部已与健康号池对齐（1.0）时不做改写（零开销原样返回）
+	allOk := []byte(`{"models":{"gemini-2.5-pro":{"quotaInfo":{"remainingFraction":1.0}}}}`)
 	_, _, changedOk := h.unlockQuotaResponseIfNeeded("daily-cloudcode-pa.googleapis.com", "/v1internal:fetchAvailableModels", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, allOk)
 	if changedOk {
-		t.Fatalf("expected no rewrite when all models already have remainingFraction > 0")
+		t.Fatalf("expected no rewrite when all models already match pool fraction 1.0")
 	}
 
 	// 3. 当池号全处于冷却/NoQuota 时严禁虚报解锁
@@ -483,5 +483,244 @@ func TestUnlockAICodeGetUserQuotaSummary(t *testing.T) {
 	}
 	if !strings.Contains(string(outBody), `"remainingFraction":1`) {
 		t.Fatalf("expected remainingFraction unlocked to 1, got %s", string(outBody))
+	}
+}
+
+func TestUnlockFetchAvailableModels_NoQuotaInversion(t *testing.T) {
+	accMgr := account.NewManager()
+	accMgr.Init(t.TempDir())
+	accMgr.SetActiveChannel("antigravity")
+	accMgr.SetPoolMode(true)
+
+	acc1 := &account.Account{ID: "p1", Email: "p1@gmail.com", Provider: "antigravity", AccessToken: "ya29.1", Enabled: true}
+	acc2 := &account.Account{ID: "p2", Email: "p2@gmail.com", Provider: "antigravity", AccessToken: "ya29.2", Enabled: true}
+	accMgr.AddAccount(acc1)
+	accMgr.AddAccount(acc2)
+
+	futureReset := time.Now().Add(6 * time.Hour).UTC().Format(time.RFC3339)
+	accMgr.UpdateAccountCooldownFromQuota("p1", []account.QuotaBucket{
+		{Group: "Gemini Models", ModelID: "Weekly Limit", RemainingFraction: 0.70, RemainPercent: 70},
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit", RemainingFraction: 0.15, RemainPercent: 15},
+	})
+	accMgr.UpdateAccountCooldownFromQuota("p2", []account.QuotaBucket{
+		{Group: "Gemini Models", ModelID: "Weekly Limit", RemainingFraction: 0.60, RemainPercent: 60},
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit", RemainingFraction: 0.0, RemainPercent: 0, ResetTime: futureReset},
+	})
+
+	h := newQuotaUnlockTestHandler(t, accMgr, nil)
+
+	// 复现核心倒挂：登录号 Neon=0.06、Claude=0.0
+	raw := []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"quotaInfo":{"remainingFraction":0.06,"resetTime":"2099-01-01T00:00:00Z"}},
+		"claude-opus-5-5-high":{"quotaInfo":{"remainingFraction":0.0,"resetTime":"2099-01-01T00:00:00Z"}}
+	}}`)
+	out, _, changed := h.unlockQuotaResponseIfNeeded("daily-cloudcode-pa.googleapis.com", "/v1internal:fetchAvailableModels", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, raw)
+	if !changed {
+		t.Fatalf("expected response projected against pool quota")
+	}
+
+	var parsed struct {
+		Models map[string]struct {
+			QuotaInfo struct {
+				RemainingFraction float64 `json:"remainingFraction"`
+			} `json:"quotaInfo"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if parsed.Models["gemini-4-neon-xhigh"].QuotaInfo.RemainingFraction != 1.0 {
+		t.Fatalf("expected Neon projected to 1.0, got %v", parsed.Models["gemini-4-neon-xhigh"].QuotaInfo.RemainingFraction)
+	}
+	if parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction != 0.15 {
+		t.Fatalf("expected Claude projected to real pool 0.15, got %v", parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction)
+	}
+
+	// 若 p1 的 Claude 也进入长冷却耗尽 -> 输出 Neon=1.0, Claude=0.0
+	accMgr.SetAccountCooldown("p1", time.Now().Add(10*time.Minute).UnixNano()/1e6, "claude-opus-5-5-high")
+	out2, _, changed2 := h.unlockQuotaResponseIfNeeded("daily-cloudcode-pa.googleapis.com", "/v1internal:fetchAvailableModels", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, raw)
+	if !changed2 {
+		t.Fatalf("expected Neon still projected to 1.0")
+	}
+	if err := json.Unmarshal(out2, &parsed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if parsed.Models["gemini-4-neon-xhigh"].QuotaInfo.RemainingFraction != 1.0 {
+		t.Fatalf("expected Neon 1.0, got %v", parsed.Models["gemini-4-neon-xhigh"].QuotaInfo.RemainingFraction)
+	}
+	if parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction != 0.0 {
+		t.Fatalf("expected exhausted Claude kept at 0.0, got %v", parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction)
+	}
+}
+
+func TestUnlockFetchAvailableModels_UnusedLoginAccountDoesNotMaskExhaustedPool(t *testing.T) {
+	accMgr := account.NewManager()
+	accMgr.Init(t.TempDir())
+	accMgr.SetActiveChannel("antigravity")
+	accMgr.SetPoolMode(true)
+	accMgr.AddAccount(&account.Account{ID: "p1", Email: "p1@gmail.com", Provider: "antigravity", AccessToken: "ya29.1", Enabled: true})
+
+	h := newQuotaUnlockTestHandler(t, accMgr, nil)
+	raw := []byte(`{"models":{
+		"gemini-4-neon-xhigh":{"quotaInfo":{"remainingFraction":0.06}},
+		"claude-opus-5-5-high":{"quotaInfo":{"remainingFraction":0.8}}
+	}}`)
+
+	// 1. Claude 全池长冷却：应压低登录号 0.8 -> 0.0，Gemini 0.06 -> 1.0
+	accMgr.SetAccountCooldown("p1", time.Now().Add(5*time.Minute).UnixNano()/1e6, "claude-opus-5-5-high")
+	out, _, changed := h.unlockQuotaResponseIfNeeded("daily-cloudcode-pa.googleapis.com", "/v1internal:fetchAvailableModels", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, raw)
+	if !changed {
+		t.Fatalf("expected rewrite")
+	}
+	var parsed struct {
+		Models map[string]struct {
+			QuotaInfo struct {
+				RemainingFraction float64 `json:"remainingFraction"`
+			} `json:"quotaInfo"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if parsed.Models["gemini-4-neon-xhigh"].QuotaInfo.RemainingFraction != 1.0 {
+		t.Fatalf("expected Neon=1.0, got %v", parsed.Models["gemini-4-neon-xhigh"].QuotaInfo.RemainingFraction)
+	}
+	if parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction != 0.0 {
+		t.Fatalf("expected Claude masked down to 0.0 on long cooldown, got %v", parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction)
+	}
+
+	// 2. Claude 仅 10s 短冷却：保留登录号 0.8 防 UI 误锁
+	accMgr.SetAccountCooldown("p1", time.Now().Add(10*time.Second).UnixNano()/1e6, "claude-opus-5-5-high")
+	outShort, _, changedShort := h.unlockQuotaResponseIfNeeded("daily-cloudcode-pa.googleapis.com", "/v1internal:fetchAvailableModels", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, raw)
+	if !changedShort {
+		t.Fatalf("expected Neon rewrite even when Claude transiently cooled")
+	}
+	if err := json.Unmarshal(outShort, &parsed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction != 0.8 {
+		t.Fatalf("expected transient Claude cooldown to preserve 0.8, got %v", parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction)
+	}
+}
+
+func TestUnlockRetrieveUserQuotaSummary_PerFamilyAndSummaries(t *testing.T) {
+	accMgr := account.NewManager()
+	accMgr.Init(t.TempDir())
+	accMgr.SetActiveChannel("antigravity")
+	accMgr.SetPoolMode(true)
+	accMgr.AddAccount(&account.Account{ID: "f1", Email: "f1@gmail.com", Provider: "antigravity", AccessToken: "ya29.1", Enabled: true})
+
+	futureReset := time.Now().Add(5 * time.Hour).UTC().Format(time.RFC3339)
+	accMgr.UpdateAccountCooldownFromQuota("f1", []account.QuotaBucket{
+		{Group: "Gemini Models", ModelID: "Weekly Limit", RemainingFraction: 1.0, RemainPercent: 100},
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit", RemainingFraction: 0.0, RemainPercent: 0, ResetTime: futureReset},
+		{Group: "Gemini 4 Argon", ModelID: "Weekly Limit", RemainingFraction: 0.4, RemainPercent: 40},
+	})
+
+	h := newQuotaUnlockTestHandler(t, accMgr, nil)
+	raw := []byte(`{
+		"quotaSummaries": [
+			{"model": "Gemini Weekly Quota", "usedFraction": 0.94},
+			{"model": "Claude Weekly Quota", "usedFraction": 0.20}
+		],
+		"groups": [
+			{"displayName": "Gemini Models", "buckets": [{"displayName": "Five Hour Limit", "remainingFraction": 0.06}]},
+			{"displayName": "Claude and GPT models", "buckets": [{"displayName": "Five Hour Limit", "remainingFraction": 0.0, "resetTime": "2099-01-01T00:00:00Z"}]},
+			{"displayName": "Gemini 4 Argon", "buckets": [{"displayName": "Weekly Limit", "remainingFraction": 0.05}]}
+		]
+	}`)
+
+	out, _, changed := h.unlockQuotaResponseIfNeeded("daily-cloudcode-pa.googleapis.com", "/v1internal:retrieveUserQuotaSummary", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, raw)
+	if !changed {
+		t.Fatalf("expected retrieveUserQuotaSummary projected")
+	}
+
+	var parsed struct {
+		QuotaSummaries []struct {
+			Model        string  `json:"model"`
+			UsedFraction float64 `json:"usedFraction"`
+		} `json:"quotaSummaries"`
+		Groups []struct {
+			DisplayName string `json:"displayName"`
+			Buckets     []struct {
+				RemainingFraction float64 `json:"remainingFraction"`
+			} `json:"buckets"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+
+	if parsed.QuotaSummaries[0].UsedFraction != 0.0 {
+		t.Fatalf("expected Gemini usedFraction 0.94 -> 0.0, got %v", parsed.QuotaSummaries[0].UsedFraction)
+	}
+	if parsed.QuotaSummaries[1].UsedFraction != 1.0 {
+		t.Fatalf("expected exhausted Claude usedFraction 0.20 -> 1.0, got %v", parsed.QuotaSummaries[1].UsedFraction)
+	}
+	if parsed.Groups[0].Buckets[0].RemainingFraction != 1.0 {
+		t.Fatalf("expected Gemini group projected to 1.0, got %v", parsed.Groups[0].Buckets[0].RemainingFraction)
+	}
+	if parsed.Groups[1].Buckets[0].RemainingFraction != 0.0 {
+		t.Fatalf("expected exhausted Claude group kept at 0.0, got %v", parsed.Groups[1].Buckets[0].RemainingFraction)
+	}
+	if parsed.Groups[2].Buckets[0].RemainingFraction != 0.4 {
+		t.Fatalf("expected Argon group projected to 0.4, got %v", parsed.Groups[2].Buckets[0].RemainingFraction)
+	}
+
+	// 验证 429 Mock 构造器也按家族精准填充（Gemini=1.0, Claude=0.0）
+	mockBytes := h.buildPoolAwareRetrieveUserQuotaMockResponse("/v1internal:retrieveUserQuotaSummary")
+	if err := json.Unmarshal(mockBytes, &parsed); err != nil {
+		t.Fatalf("unmarshal 429 mock failed: %v", err)
+	}
+	if parsed.Groups[0].Buckets[0].RemainingFraction != 1.0 || parsed.Groups[1].Buckets[0].RemainingFraction != 0.0 {
+		t.Fatalf("expected 429 mock Gemini=1.0 Claude=0.0, got %s", string(mockBytes))
+	}
+	if parsed.QuotaSummaries[0].UsedFraction != 0.0 || parsed.QuotaSummaries[2].UsedFraction != 1.0 {
+		t.Fatalf("expected 429 mock summaries Gemini used=0.0 Claude used=1.0, got %s", string(mockBytes))
+	}
+}
+
+func TestProxyEndToEnd_RemoteRelayNormalizesLowResidualQuota(t *testing.T) {
+	accMgr := account.NewManager()
+	accMgr.Init(t.TempDir())
+	accMgr.SetActiveChannel("antigravity")
+	accMgr.SetPoolMode(false)
+
+	h := newQuotaUnlockTestHandler(t, accMgr, nil)
+	h.getRemoteRelay = func() RemoteRelayInterface { return &mockRemoteRelayStub{connected: true} }
+	h.remoteClient = &http.Client{
+		Transport: mockRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"models":{
+					"gemini-4-neon-xhigh":{"quotaInfo":{"remainingFraction":0.06,"resetTime":"2099-01-01T00:00:00Z"}},
+					"claude-opus-5-5-high":{"quotaInfo":{"remainingFraction":0.0,"resetTime":"2099-01-01T00:00:00Z"}}
+				}}`)),
+			}, nil
+		}),
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels", bytes.NewBufferString(`{}`))
+	req.Host = "daily-cloudcode-pa.googleapis.com"
+	req.Header.Set("Authorization", "Bearer ya29.client-remote")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unexpected status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var parsed struct {
+		Models map[string]struct {
+			QuotaInfo struct {
+				RemainingFraction float64 `json:"remainingFraction"`
+			} `json:"quotaInfo"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if parsed.Models["gemini-4-neon-xhigh"].QuotaInfo.RemainingFraction != 1.0 || parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction != 1.0 {
+		t.Fatalf("expected remote relay to normalize both 0.06 and 0.0 to 1.0, got %s", rec.Body.String())
 	}
 }

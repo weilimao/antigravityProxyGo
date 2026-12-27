@@ -343,6 +343,72 @@ func (r *Router) FindStickyAccount(sessionKey string, availableAccounts []*accou
 	return nil
 }
 
+// selectLeastBoundAccountLocked 在调用方持有读锁或写锁的前提下，过滤过期绑定后按「最少活跃会话数 + 哈希打散」选号。
+// 当 pruneExpired 为 true（仅允许写锁路径）时，顺带删除已超过 sessionTTLMS 的过期条目。
+// 返回 (选中账号, 当前最小活跃会话数, 最小活跃会话数层级候选数)。
+func (r *Router) selectLeastBoundAccountLocked(sessionKey string, availableAccounts []*account.Account, now int64, pruneExpired bool) (*account.Account, int, int) {
+	if len(availableAccounts) == 0 {
+		return nil, 0, 0
+	}
+	activeCounts := make(map[string]int, len(availableAccounts))
+	for k, entry := range r.sessionMap {
+		if now-entry.LastActive > sessionTTLMS {
+			if pruneExpired {
+				delete(r.sessionMap, k)
+			}
+			continue
+		}
+		activeCounts[entry.AccountID]++
+	}
+
+	minCount := activeCounts[availableAccounts[0].ID]
+	for _, a := range availableAccounts[1:] {
+		if c := activeCounts[a.ID]; c < minCount {
+			minCount = c
+		}
+	}
+
+	minTier := make([]*account.Account, 0, len(availableAccounts))
+	for _, a := range availableAccounts {
+		if activeCounts[a.ID] == minCount {
+			minTier = append(minTier, a)
+		}
+	}
+
+	index := r.hashToIndex(sessionKey, len(minTier))
+	return minTier[index], minCount, len(minTier)
+}
+
+// PreviewAssignAccount 执行只读选号预演，返回当前会话若分配时将命中的账号，
+// 但绝不修改 sessionMap 或触发落盘（供预压缩等可能失败/取消的前置流程使用）。
+func (r *Router) PreviewAssignAccount(sessionKey string, availableAccounts []*account.Account) *account.Account {
+	if r == nil || len(availableAccounts) == 0 {
+		return nil
+	}
+	now := time.Now().UnixNano() / int64(time.Millisecond)
+	baseKey, subSuffix := parseBaseSessionKey(sessionKey)
+
+	r.RLock()
+	defer r.RUnlock()
+
+	if subSuffix == "" {
+		if siblingAccount := r.getActiveSiblingAccountLocked(baseKey, availableAccounts, now); siblingAccount != nil {
+			return siblingAccount
+		}
+	}
+
+	if existing, found := r.sessionMap[sessionKey]; found && now-existing.LastActive <= sessionTTLMS {
+		for _, a := range availableAccounts {
+			if a.ID == existing.AccountID {
+				return a
+			}
+		}
+	}
+
+	assigned, _, _ := r.selectLeastBoundAccountLocked(sessionKey, availableAccounts, now, false)
+	return assigned
+}
+
 func (r *Router) GetOrAssignAccount(sessionKey string, availableAccounts []*account.Account, logFn func(string)) *account.Account {
 	if len(availableAccounts) == 0 {
 		return nil
@@ -427,32 +493,13 @@ func (r *Router) GetOrAssignAccount(sessionKey string, availableAccounts []*acco
 		delete(r.sessionMap, sessionKey)
 	}
 
-	// Strategy 1: prefer idle accounts (打散分配给空闲账号)
-	boundAccountIDs := make(map[string]bool, len(r.sessionMap))
-	for _, entry := range r.sessionMap {
-		boundAccountIDs[entry.AccountID] = true
-	}
-
-	var idleAccounts []*account.Account
-	for _, a := range availableAccounts {
-		if !boundAccountIDs[a.ID] {
-			idleAccounts = append(idleAccounts, a)
-		}
-	}
-
-	var assigned *account.Account
-	if len(idleAccounts) > 0 {
-		index := r.hashToIndex(sessionKey, len(idleAccounts))
-		assigned = idleAccounts[index]
-		if logFn != nil {
-			logFn(fmt.Sprintf("🆕 [粘性路由] 会话 %s 分配至空闲账号: %s (空闲 %d/%d)", sessionKey, assigned.Email, len(idleAccounts), len(availableAccounts)))
-		}
-	} else {
-		// Strategy 2: consistent hash scatter
-		index := r.hashToIndex(sessionKey, len(availableAccounts))
-		assigned = availableAccounts[index]
-		if logFn != nil {
-			logFn(fmt.Sprintf("🆕 [粘性路由] 会话 %s 哈希分配账号: %s (所有账号均已绑定)", sessionKey, assigned.Email))
+	// Strategy: 过滤 30m 过期绑定后按「最少活跃会话数优先（空闲=0）+ 哈希打散」均衡分配
+	assigned, minCount, minTierCount := r.selectLeastBoundAccountLocked(sessionKey, availableAccounts, now, true)
+	if logFn != nil {
+		if minCount == 0 {
+			logFn(fmt.Sprintf("🆕 [粘性路由] 会话 %s 分配至空闲账号: %s (空闲 %d/%d)", sessionKey, assigned.Email, minTierCount, len(availableAccounts)))
+		} else {
+			logFn(fmt.Sprintf("🆕 [粘性路由] 会话 %s 按最少活跃会话分配账号: %s (当前最少 %d 个会话，候选 %d/%d)", sessionKey, assigned.Email, minCount, minTierCount, len(availableAccounts)))
 		}
 	}
 
@@ -731,5 +778,24 @@ func (r *Router) UnbindSession(sessionKey string) bool {
 		r.SaveToDisk()
 	}
 	return found
+}
+
+// UnbindSessionIfAccount 仅当指定会话当前仍绑定到 accountID 时才执行解绑并落盘，
+// 避免异步/前置错误误删已被其他请求重新绑定的新账号。
+func (r *Router) UnbindSessionIfAccount(sessionKey, accountID string) bool {
+	if r == nil || strings.TrimSpace(sessionKey) == "" || strings.TrimSpace(accountID) == "" {
+		return false
+	}
+	r.Lock()
+	entry, found := r.sessionMap[sessionKey]
+	removed := found && entry.AccountID == accountID
+	if removed {
+		delete(r.sessionMap, sessionKey)
+	}
+	r.Unlock()
+	if removed {
+		r.SaveToDisk()
+	}
+	return removed
 }
 

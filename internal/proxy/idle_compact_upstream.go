@@ -21,8 +21,9 @@ import (
 // IdleCompactRequestMeta 携带入站主请求协议上下文，用于使代理触发的摘要压缩请求
 // 在目标 Host、User-Agent、请求头、Project 隔离与上下文信封字段上与官方原生压缩严格对齐。
 type IdleCompactRequestMeta struct {
-	TargetHost            string
-	InboundUserAgent      string
+	TargetHost               string
+	ContextKey               string
+	InboundUserAgent         string
 	InboundHeaders        http.Header
 	RawBodyProject        string
 	RawTopUserAgent       string
@@ -30,9 +31,10 @@ type IdleCompactRequestMeta struct {
 	RawSystemInstruction  json.RawMessage
 	AccountSwitching      bool
 	Channel               string
-	PreferredAccountID    string
-	ExcludedAccountIDs    map[string]bool
-	OnAccountRejected     func(accountID string)
+	PreferredAccountID       string
+	ExcludedAccountIDs       map[string]bool
+	OnAccountRejected        func(accountID string)
+	OnSummaryAccountSelected func(accountID string)
 }
 
 func enrichIdleCompactRequestMeta(meta IdleCompactRequestMeta, env *contentsEnvelope) IdleCompactRequestMeta {
@@ -85,6 +87,7 @@ func (ic *IdleCompactor) defaultSummaryCallerWithMeta(
 	summaryModel string,
 	summaryContents []json.RawMessage,
 	meta IdleCompactRequestMeta,
+	summaryTimeout time.Duration,
 ) (string, string, error) {
 	if ic.accountMgr == nil {
 		return "", "", errors.New("account manager is nil")
@@ -133,7 +136,7 @@ func (ic *IdleCompactor) defaultSummaryCallerWithMeta(
 	}
 
 	outboundUA := ic.resolveSummaryOutboundUA(meta.InboundUserAgent)
-	httpClient := ic.resolveHTTPClient(accKey)
+	httpClient := ic.resolveHTTPClient(accKey, summaryTimeout)
 
 	outboundHeaders, statusCode, respBody, firstByteMs, durationMs, err := ic.executeSummaryHTTP(ctx, httpClient, acc, accKey, targetURL, token, outboundUA, meta.InboundHeaders, payloadBytes)
 	if statusCode == http.StatusUnauthorized && !refreshedOnce && refreshFn != nil {
@@ -161,181 +164,10 @@ func (ic *IdleCompactor) defaultSummaryCallerWithMeta(
 	}
 
 	text, err := extractSummaryTextFromResponse(respBody)
+	if err == nil && strings.TrimSpace(text) != "" && meta.OnSummaryAccountSelected != nil {
+		meta.OnSummaryAccountSelected(acc.ID)
+	}
 	return text, effectiveModel, err
-}
-
-func poolAllProbedRejectModel(accounts []*account.Account, model string) bool {
-	if len(accounts) == 0 {
-		return false
-	}
-	anyKnown := false
-	for _, acc := range accounts {
-		if acc == nil {
-			continue
-		}
-		known, supported := acc.ExplicitlySupportsModel(model)
-		if known {
-			anyKnown = true
-			if supported {
-				return false
-			}
-		}
-	}
-	return anyKnown
-}
-
-func filterIdleCompactExcluded(accounts []*account.Account, excluded map[string]bool) []*account.Account {
-	if len(excluded) == 0 || len(accounts) == 0 {
-		return accounts
-	}
-	out := make([]*account.Account, 0, len(accounts))
-	for _, a := range accounts {
-		if a != nil && !excluded[a.ID] {
-			out = append(out, a)
-		}
-	}
-	return out
-}
-
-func (ic *IdleCompactor) getFilteredAccountsForModel(channel, model string, excluded map[string]bool) []*account.Account {
-	if ic.accountMgr == nil || strings.TrimSpace(model) == "" {
-		return nil
-	}
-	avail := filterIdleCompactExcluded(ic.accountMgr.GetAvailableAccountsForChannel(channel, model), excluded)
-	if !ic.isChannelPoolEnabled(channel) && len(avail) > 1 {
-		avail = avail[:1]
-	}
-	if poolAllProbedRejectModel(avail, model) {
-		return nil
-	}
-	return avail
-}
-
-func isValidSummaryFallbackModel(model string) bool {
-	m := strings.TrimSpace(model)
-	return m != "" && m != "unknown" && m != "antigravity-core"
-}
-
-// pickSummaryAccountAndModel 严格保持「摘要账号 == 后续主对话账号」同号一致：
-//   - 若指定 PreferredAccountID（切号压缩）或存在粘性绑定，且该账号不支持摘要模型，则就地回退到主模型，
-//     绝不跨借号池其他账号发起摘要；
-//   - 冷启动未绑定时，优先挑选同时支持摘要模型与主模型的交集账号并绑定；若交集为空则回退主模型单池选号绑定。
-func (ic *IdleCompactor) pickSummaryAccountAndModel(
-	channel, sessionKey, currentModel, summaryModel string,
-	meta IdleCompactRequestMeta,
-) (*account.Account, string) {
-	effective := strings.TrimSpace(summaryModel)
-	mainModel := strings.TrimSpace(currentModel)
-	hasMainFallback := isValidSummaryFallbackModel(mainModel) && !strings.EqualFold(mainModel, effective)
-
-	summaryAvail := ic.getFilteredAccountsForModel(channel, effective, meta.ExcludedAccountIDs)
-	var mainAvail []*account.Account
-	if hasMainFallback {
-		mainAvail = ic.getFilteredAccountsForModel(channel, mainModel, meta.ExcludedAccountIDs)
-	} else {
-		mainAvail = summaryAvail
-	}
-
-	// 1. 显式指定目标账号（如跨账号切换压缩）：仅围绕该账号匹配，必要时降级主模型
-	if meta.PreferredAccountID != "" {
-		for _, a := range summaryAvail {
-			if a != nil && a.ID == meta.PreferredAccountID {
-				return a, effective
-			}
-		}
-		if hasMainFallback {
-			for _, a := range mainAvail {
-				if a != nil && a.ID == meta.PreferredAccountID {
-					ic.logf("⚠️ [超时自动压缩] 切号目标账号 %s 不支持摘要模型 %s，已回退当前对话主模型 %s 保持同号",
-						a.Email, effective, mainModel)
-					return a, mainModel
-				}
-			}
-		}
-		return nil, effective
-	}
-
-	// 2. 已有粘性会话绑定：优先延续原会话账号，避免中途换号摘要
-	if ic.sessionRouter != nil {
-		if sticky := ic.sessionRouter.FindStickyAccount(sessionKey, summaryAvail); sticky != nil {
-			return sticky, effective
-		}
-		if hasMainFallback {
-			if sticky := ic.sessionRouter.FindStickyAccount(sessionKey, mainAvail); sticky != nil {
-				ic.logf("⚠️ [超时自动压缩] 会话绑定账号 %s 不支持摘要模型 %s，已回退主模型 %s 保持同号一致",
-					sticky.Email, effective, mainModel)
-				return sticky, mainModel
-			}
-		}
-	}
-
-	// 3. 冷恢复 / 未绑定：严禁异号借用，优先交集绑定，无交集时回退主模型
-	limit := ic.accountMgr.GetAntigravityMaxConcurrency()
-	if channel == "project" {
-		limit = ic.accountMgr.GetProjectMaxConcurrency()
-	}
-
-	if hasMainFallback {
-		mainSet := make(map[string]bool, len(mainAvail))
-		for _, ma := range mainAvail {
-			if ma != nil {
-				mainSet[ma.ID] = true
-			}
-		}
-		var common []*account.Account
-		for _, sa := range summaryAvail {
-			if sa != nil && mainSet[sa.ID] {
-				common = append(common, sa)
-			}
-		}
-		if len(common) > 0 {
-			candidates := ic.accountMgr.FilterByConcurrency(common, limit)
-			if len(candidates) == 0 {
-				candidates = common
-			}
-			if ic.sessionRouter != nil {
-				routable := ic.accountMgr.SelectPriorityTierAccounts(candidates, channel, mainModel)
-				if assigned := ic.sessionRouter.GetOrAssignAccount(sessionKey, routable, nil); assigned != nil {
-					return assigned, effective
-				}
-			}
-			return ic.accountMgr.LeastLoadedAccount(candidates), effective
-		}
-		if len(mainAvail) > 0 {
-			ic.logf("⚠️ [超时自动压缩] 摘要模型 %s 与主模型 %s 无同号交集，已自动回退主模型以保证单号对齐", effective, mainModel)
-			effective = mainModel
-			summaryAvail = mainAvail
-		}
-	}
-
-	if len(summaryAvail) == 0 {
-		return nil, effective
-	}
-	candidates := ic.accountMgr.FilterByConcurrency(summaryAvail, limit)
-	if len(candidates) == 0 {
-		candidates = summaryAvail
-	}
-	if ic.sessionRouter != nil {
-		tierModel := effective
-		if isValidSummaryFallbackModel(mainModel) {
-			tierModel = mainModel
-		}
-		routable := ic.accountMgr.SelectPriorityTierAccounts(candidates, channel, tierModel)
-		if assigned := ic.sessionRouter.GetOrAssignAccount(sessionKey, routable, nil); assigned != nil {
-			return assigned, effective
-		}
-	}
-	return ic.accountMgr.LeastLoadedAccount(candidates), effective
-}
-
-func (ic *IdleCompactor) isChannelPoolEnabled(channel string) bool {
-	if ic.accountMgr == nil {
-		return false
-	}
-	if channel == "project" {
-		return ic.accountMgr.GetProjectPoolMode()
-	}
-	return ic.accountMgr.GetPoolMode()
 }
 
 func resolveSummaryAccountKey(acc *account.Account) string {
@@ -723,17 +555,16 @@ func (ic *IdleCompactor) recordSummaryRequestLog(
 		}
 	}
 
+	statusCode = resolveSummaryLogStatusCode(statusCode, reqErr)
+
 	inTokens, outTokens, cachedTokens, hitModel := 0, 0, 0, ""
-	if statusCode == http.StatusOK {
+	if statusCode == http.StatusOK && reqErr == nil {
 		inTokens, outTokens, cachedTokens, hitModel = extractSummaryUsageAndModel(respBody)
 	}
 
 	cacheStatus := "MISS"
 	if cachedTokens > 0 {
 		cacheStatus = "HIT"
-	}
-	if statusCode == 0 && reqErr != nil {
-		statusCode = http.StatusBadGateway
 	}
 
 	if strings.TrimSpace(reqID) == "" {
@@ -838,6 +669,9 @@ func (ic *IdleCompactor) handleSummaryUpstreamError(
 			ic.logf("❌ [超时自动压缩-风控隔离] 账号 %s 摘要返回积分耗尽 (HTTP %d)，标记 5 分钟冷静期并排除本轮主请求复用...", email, statusCode)
 			ic.accountMgr.UpdateAccountCredits(accID, 0)
 			ic.accountMgr.SetAccountCooldown(accID, time.Now().UnixNano()/1e6+5*60*1000, modelForCooldown)
+			if ic.sessionRouter != nil {
+				ic.sessionRouter.UnbindSessionIfAccount(sessionKey, accID)
+			}
 			reject()
 			return
 		}
@@ -853,6 +687,9 @@ func (ic *IdleCompactor) handleSummaryUpstreamError(
 		if isLongTermQuota {
 			ic.logf("⚠️ [超时自动压缩-风控隔离] 账号 %s 摘要返回配额耗尽 (HTTP %d)，标记 5 分钟冷静期并排除本轮主请求复用...", email, statusCode)
 			ic.accountMgr.SetAccountCooldown(accID, time.Now().UnixNano()/1e6+5*60*1000, modelForCooldown)
+			if ic.sessionRouter != nil {
+				ic.sessionRouter.UnbindSessionIfAccount(sessionKey, accID)
+			}
 			reject()
 			return
 		}
@@ -866,6 +703,9 @@ func (ic *IdleCompactor) handleSummaryUpstreamError(
 		if isRateLimited {
 			ic.logf("⚠️ [超时自动压缩-风控隔离] 账号 %s 摘要触发速率限制 (HTTP %d)，标记 10s 短冷静期并排除本轮主请求复用...", email, statusCode)
 			ic.accountMgr.SetAccountCooldown(accID, time.Now().UnixNano()/1e6+10*1000, modelForCooldown)
+			if ic.sessionRouter != nil {
+				ic.sessionRouter.UnbindSessionIfAccount(sessionKey, accID)
+			}
 			reject()
 			return
 		}
@@ -900,23 +740,29 @@ func (ic *IdleCompactor) handleSummaryUpstreamError(
 	if statusCode == http.StatusServiceUnavailable && strings.Contains(bodyStr, "MODEL_CAPACITY_EXHAUSTED") {
 		ic.logf("⚠️ [超时自动压缩-容量隔离] 账号 %s 摘要返回 503 MODEL_CAPACITY_EXHAUSTED，标记 60s 冷静期并排除本轮主请求复用...", email)
 		ic.accountMgr.SetAccountCooldown(accID, time.Now().UnixNano()/1e6+60*1000, modelForCooldown)
+		if ic.sessionRouter != nil {
+			ic.sessionRouter.UnbindSessionIfAccount(sessionKey, accID)
+		}
 		reject()
 	}
 }
 
-func (ic *IdleCompactor) resolveHTTPClient(accKey string) *http.Client {
+func (ic *IdleCompactor) resolveHTTPClient(accKey string, timeout time.Duration) *http.Client {
 	if ic.client != nil && ic.client.Transport != nil {
 		if _, isStd := ic.client.Transport.(*http.Transport); !isStd {
 			return ic.client
 		}
 	}
+	if timeout <= 0 {
+		timeout = idleCompactSummaryTimeout
+	}
 	if accKey != "" {
-		return netutil.GetAccountClient(accKey, idleCompactSummaryTimeout)
+		return netutil.GetAccountClient(accKey, timeout)
 	}
 	if ic.client != nil {
 		return ic.client
 	}
-	return netutil.NewClient(idleCompactSummaryTimeout)
+	return netutil.NewClient(timeout)
 }
 
 func extractSummaryTextFromResponse(respBody []byte) (string, error) {
