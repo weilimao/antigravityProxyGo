@@ -13,10 +13,11 @@ import (
 
 // Scheduler 负责「悠闲托管」定时任务的周期调度、任务并发策略控制、前置脚本门禁、派发与完成状态跟踪。
 type Scheduler struct {
-	client          *HubClient
-	preScriptRunner PreScriptRunner
-	addLog          func(string)
-	emitEvent       func(string, any)
+	client            *HubClient
+	preScriptRunner   PreScriptRunner
+	promptSynthesizer PromptSynthesizer
+	addLog            func(string)
+	emitEvent         func(string, any)
 
 	ticker      *time.Ticker
 	quit        chan struct{}
@@ -43,6 +44,21 @@ func (s *Scheduler) SetPreScriptRunner(runner PreScriptRunner) {
 	if runner != nil {
 		s.preScriptRunner = runner
 	}
+}
+
+// SetPromptSynthesizer 注入派发前 AI 指令编排器（用于解耦本地中继依赖与单测替身注入）。
+func (s *Scheduler) SetPromptSynthesizer(synth PromptSynthesizer) {
+	if synth != nil {
+		s.promptSynthesizer = synth
+	}
+}
+
+// PreviewAIPrompt 供编辑弹窗试生成预览最终指令，不修改任务状态与数据库。
+func (s *Scheduler) PreviewAIPrompt(ctx context.Context, req AIPromptRequest) (AIPromptResult, error) {
+	if s.promptSynthesizer == nil {
+		return AIPromptResult{}, fmt.Errorf("AI 指令编排服务未初始化")
+	}
+	return s.promptSynthesizer.Synthesize(ctx, req)
 }
 
 // TestPreScript 供界面编辑弹窗试运行前置 JS 脚本，不影响正式调度状态与数据库。
@@ -284,20 +300,23 @@ func (s *Scheduler) executeTask(task db.HostingTask, triggerSource string) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	prepCtx, prepCancel := context.WithTimeout(context.Background(), 15*time.Second)
 
 	// 按任务级并发策略检查冲突：默认 self 仅防本任务自身重入，工作区其他手动会话不阻塞。
-	if blocker, busyErr := s.findConcurrencyBlocker(ctx, task); busyErr == nil && blocker != nil {
+	if blocker, busyErr := s.findConcurrencyBlocker(prepCtx, task); busyErr == nil && blocker != nil {
+		prepCancel()
 		s.handleConcurrencySkip(&task, triggerSource, now, nextRun, blocker)
 		return
 	}
 
 	effectivePrompt := task.Prompt
 	injectedLen := 0
+	var scriptRes PreScriptResult
 	if task.PreScriptEnabled {
-		ok, scriptRes := s.evaluatePreScriptGate(ctx, &task, triggerSource, now, nextRun)
+		var ok bool
+		ok, scriptRes = s.evaluatePreScriptGate(prepCtx, &task, triggerSource, now, nextRun)
 		if !ok {
+			prepCancel()
 			return
 		}
 		if task.PreScriptInjectResult {
@@ -305,8 +324,20 @@ func (s *Scheduler) executeTask(task db.HostingTask, triggerSource string) {
 			injectedLen = len([]rune(strings.TrimSpace(scriptRes.OutputText)))
 		}
 	}
+	prepCancel()
 
-	cascadeID, err := s.client.DispatchGoalTask(ctx, task.WorkspaceURI, effectivePrompt, task.ModelID, task.EnableGoal)
+	// AI 动态编排使用独立超时上下文，避免推理耗时挤占前置检查或后续 Hub 派发超时预算。
+	var aiNote string
+	var aiSkipped bool
+	effectivePrompt, aiNote, aiSkipped = s.resolveEffectivePrompt(&task, triggerSource, now, nextRun, scriptRes, effectivePrompt)
+	if aiSkipped {
+		return
+	}
+
+	dispatchCtx, dispatchCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer dispatchCancel()
+
+	cascadeID, err := s.client.DispatchGoalTaskWithExecutor(dispatchCtx, task.WorkspaceURI, effectivePrompt, task.ModelID, task.ExecutionModelID, task.EnableGoal)
 	if err != nil {
 		s.recordFailure(&task, nextRun, now, triggerSource, cascadeID, err.Error())
 		return
@@ -317,8 +348,14 @@ func (s *Scheduler) executeTask(task db.HostingTask, triggerSource string) {
 		goalTag = "/goal 托管模式"
 	}
 	msg := fmt.Sprintf("已成功向工作区 [%s] 派发 %s 任务 (会话 %s)", task.WorkspacePath, goalTag, cascadeID)
+	if strings.TrimSpace(task.ExecutionModelID) != "" {
+		msg += fmt.Sprintf("（Orchestrator 执行器: %s）", strings.TrimSpace(task.ExecutionModelID))
+	}
 	if injectedLen > 0 {
 		msg += fmt.Sprintf("（已附带前置脚本返回结果 %d 字符）", injectedLen)
+	}
+	if aiNote != "" {
+		msg += fmt.Sprintf("（%s）", aiNote)
 	}
 	s.logf("☕ [悠闲托管] 任务 [%s] %s", task.Name, msg)
 

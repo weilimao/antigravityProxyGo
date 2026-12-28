@@ -155,6 +155,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:enabled', val: boolean): void;
   (e: 'update:script', val: string): void;
+  (e: 'update:testResult', val: PreScriptTestResult | null): void;
 }>();
 
 const t = (key: string) => {
@@ -198,6 +199,7 @@ function onToggleEnabled(event: Event) {
 
 function applyTemplate(kind: 'http' | 'git') {
   testResult.value = null;
+  emit('update:testResult', null);
   emit('update:script', kind === 'http' ? httpTemplate : gitTemplate);
 }
 
@@ -216,6 +218,7 @@ function onTabIndent(event: KeyboardEvent) {
 async function handleTestRun() {
   testing.value = true;
   testResult.value = null;
+  emit('update:testResult', null);
   try {
     const res = await ipcRenderer.invoke('hosting:tasks:test-script', {
       taskId: props.taskId,
@@ -235,6 +238,7 @@ async function handleTestRun() {
         error: res?.error || '试运行调用失败',
       };
     }
+    emit('update:testResult', testResult.value);
   } catch (err: any) {
     testResult.value = {
       proceed: false,
@@ -242,6 +246,7 @@ async function handleTestRun() {
       durationMs: 0,
       error: err?.message || '试运行异常',
     };
+    emit('update:testResult', testResult.value);
   } finally {
     testing.value = false;
   }

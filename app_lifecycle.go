@@ -515,6 +515,7 @@ func (a *App) startup(ctx context.Context) {
 		conversations.WithTaskRefProvider(buildHostingTaskRefMap),
 	)
 	a.hostingScheduler = hosting.NewScheduler(a.hostingClient, a.AddLog, a.emitEvent)
+	a.hostingScheduler.SetPromptSynthesizer(a.newRelayPromptSynthesizer())
 	a.hostingScheduler.Start()
 	a.startOrReloadHostingMCP()
 

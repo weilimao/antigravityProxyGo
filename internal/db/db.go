@@ -192,6 +192,7 @@ func runMigrations(db *sql.DB, dataDir string) error {
 			workspace_path TEXT NOT NULL,
 			prompt TEXT NOT NULL,
 			model_id TEXT NOT NULL DEFAULT '',
+			execution_model_id TEXT NOT NULL DEFAULT '',
 			enable_goal INTEGER NOT NULL DEFAULT 1,
 			schedule_type TEXT NOT NULL DEFAULT 'interval',
 			interval_seconds INTEGER NOT NULL DEFAULT 3600,
@@ -204,6 +205,9 @@ func runMigrations(db *sql.DB, dataDir string) error {
 			pre_script TEXT NOT NULL DEFAULT '',
 			pre_script_inject_result INTEGER NOT NULL DEFAULT 0,
 			concurrency_policy TEXT NOT NULL DEFAULT 'self',
+			ai_prompt_enabled INTEGER NOT NULL DEFAULT 0,
+			ai_prompt_model TEXT NOT NULL DEFAULT '',
+			ai_prompt_fallback TEXT NOT NULL DEFAULT 'fallback',
 			enabled INTEGER NOT NULL DEFAULT 1,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
@@ -269,6 +273,11 @@ func runMigrations(db *sql.DB, dataDir string) error {
 	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN pre_script TEXT NOT NULL DEFAULT '';`)
 	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN pre_script_inject_result INTEGER NOT NULL DEFAULT 0;`)
 	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN concurrency_policy TEXT NOT NULL DEFAULT 'self';`)
+	// hosting_tasks: 存量数据库平滑升级, 补充 AI 动态生成派发指令配置字段与 Orchestrator 自定义执行器字段
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN ai_prompt_enabled INTEGER NOT NULL DEFAULT 0;`)
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN ai_prompt_model TEXT NOT NULL DEFAULT '';`)
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN ai_prompt_fallback TEXT NOT NULL DEFAULT 'fallback';`)
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN execution_model_id TEXT NOT NULL DEFAULT '';`)
 
 	// --- Versioned Migrations ---
 	migrationVersion := getMigrationVersion(db)

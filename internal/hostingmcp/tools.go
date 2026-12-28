@@ -105,6 +105,7 @@ func listToolDefinitions() []mcpTool {
 					"workspaceUri":      map[string]any{"type": "string", "description": "工作区 URI"},
 					"prompt":            map[string]any{"type": "string", "description": "派发给 Antigravity 的任务指令"},
 					"modelId":           map[string]any{"type": "string", "description": "可选模型 ID，空串跟随客户端默认"},
+					"executionModelId":  map[string]any{"type": "string", "description": "可选：Orchestrator 自定义规划器/执行器组合时传入执行器模型 ID（如 planExecuteConfig.executionModel）；普通模型或预设 Orchestrator 应留空"},
 					"enableGoal":        map[string]any{"type": "boolean", "description": "是否启用 /goal 长程托管模式"},
 					"scheduleType":      map[string]any{"type": "string", "enum": []string{"interval", "daily"}, "description": "调度模式"},
 					"intervalSeconds":   map[string]any{"type": "integer", "description": "interval 模式下的间隔秒数（最低 60）"},
@@ -113,6 +114,9 @@ func listToolDefinitions() []mcpTool {
 					"preScript":             map[string]any{"type": "string", "description": "前置检查 JS 脚本内容"},
 					"preScriptInjectResult": map[string]any{"type": "boolean", "description": "是否接收前置脚本返回结果并附带派发给会话"},
 					"concurrencyPolicy":     map[string]any{"type": "string", "enum": []string{"self", "allow", "workspace"}, "description": "并发控制策略：self(默认，仅防本任务自身重入，工作区手动会话不阻塞)、allow(完全允许并发)、workspace(工作区级串行)"},
+					"aiPromptEnabled":       map[string]any{"type": "boolean", "description": "可选：是否在每次派发前经本地中继回环调用 AI 结合需求与前置结果动态编排最终指令"},
+					"aiPromptModel":         map[string]any{"type": "string", "description": "可选：启用 aiPromptEnabled 时使用的本地中继推理模型名"},
+					"aiPromptFallback":      map[string]any{"type": "string", "enum": []string{"fallback", "skip"}, "description": "可选：AI 动态编排失败时的降级策略：fallback(默认，回退基础指令继续派发)、skip(跳过本轮)"},
 					"enabled":               map[string]any{"type": "boolean", "description": "是否启用定时调度"},
 					"validatePreScript": map[string]any{"type": "boolean", "description": "启用前置脚本时是否保存前先做沙箱校验，默认 true"},
 				},
@@ -328,8 +332,9 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 		WorkspacePath     *string `json:"workspacePath"`
 		WorkspaceURI      *string `json:"workspaceUri"`
 		Prompt            *string `json:"prompt"`
-		ModelID           *string `json:"modelId"`
-		EnableGoal        *bool   `json:"enableGoal"`
+		ModelID               *string `json:"modelId"`
+		ExecutionModelID      *string `json:"executionModelId"`
+		EnableGoal            *bool   `json:"enableGoal"`
 		ScheduleType      *string `json:"scheduleType"`
 		IntervalSeconds   *int    `json:"intervalSeconds"`
 		DailyTime         *string `json:"dailyTime"`
@@ -337,6 +342,9 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 		PreScript             *string `json:"preScript"`
 		PreScriptInjectResult *bool   `json:"preScriptInjectResult"`
 		ConcurrencyPolicy     *string `json:"concurrencyPolicy"`
+		AIPromptEnabled       *bool   `json:"aiPromptEnabled"`
+		AIPromptModel         *string `json:"aiPromptModel"`
+		AIPromptFallback      *string `json:"aiPromptFallback"`
 		Enabled               *bool   `json:"enabled"`
 		ValidatePreScript *bool   `json:"validatePreScript"`
 	}
@@ -361,6 +369,7 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 			IntervalSeconds:   1800,
 			DailyTime:         "02:00",
 			ConcurrencyPolicy: hosting.ConcurrencyPolicySelf,
+			AIPromptFallback:  hosting.AIPromptFallbackFallback,
 			Enabled:           true,
 		}
 	}
@@ -399,6 +408,12 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 	if args.ModelID != nil {
 		task.ModelID = strings.TrimSpace(*args.ModelID)
 	}
+	if args.ExecutionModelID != nil {
+		task.ExecutionModelID = strings.TrimSpace(*args.ExecutionModelID)
+	}
+	if task.ModelID == "" {
+		task.ExecutionModelID = ""
+	}
 	if args.EnableGoal != nil {
 		task.EnableGoal = *args.EnableGoal
 	}
@@ -435,6 +450,24 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 	}
 	if task.ConcurrencyPolicy == "" {
 		task.ConcurrencyPolicy = hosting.ConcurrencyPolicySelf
+	}
+	if args.AIPromptEnabled != nil {
+		task.AIPromptEnabled = *args.AIPromptEnabled
+	}
+	if args.AIPromptModel != nil {
+		task.AIPromptModel = strings.TrimSpace(*args.AIPromptModel)
+	}
+	if args.AIPromptFallback != nil {
+		if !hosting.IsValidAIPromptFallback(*args.AIPromptFallback) {
+			return nil, true, fmt.Errorf("aiPromptFallback 无效，仅支持 fallback / skip")
+		}
+		task.AIPromptFallback = hosting.NormalizeAIPromptFallback(*args.AIPromptFallback)
+	}
+	if task.AIPromptFallback == "" {
+		task.AIPromptFallback = hosting.AIPromptFallbackFallback
+	}
+	if task.AIPromptEnabled && strings.TrimSpace(task.AIPromptModel) == "" {
+		return nil, true, fmt.Errorf("启用 AI 动态生成派发指令时 aiPromptModel 不能为空")
 	}
 	if args.Enabled != nil {
 		task.Enabled = *args.Enabled

@@ -12,9 +12,10 @@ type HostingTask struct {
 	Name            string     `json:"name"`
 	WorkspaceURI    string     `json:"workspaceUri"`
 	WorkspacePath   string     `json:"workspacePath"`
-	Prompt          string     `json:"prompt"`
-	ModelID         string     `json:"modelId"`
-	EnableGoal      bool       `json:"enableGoal"`
+	Prompt                string     `json:"prompt"`
+	ModelID               string     `json:"modelId"`
+	ExecutionModelID      string     `json:"executionModelId"`
+	EnableGoal            bool       `json:"enableGoal"`
 	ScheduleType    string     `json:"scheduleType"` // "interval" or "daily"
 	IntervalSeconds int        `json:"intervalSeconds"`
 	DailyTime       string     `json:"dailyTime"` // "HH:MM"
@@ -26,6 +27,9 @@ type HostingTask struct {
 	PreScript             string     `json:"preScript"`
 	PreScriptInjectResult bool       `json:"preScriptInjectResult"`
 	ConcurrencyPolicy     string     `json:"concurrencyPolicy"` // "self" (default), "allow", "workspace"
+	AIPromptEnabled       bool       `json:"aiPromptEnabled"`
+	AIPromptModel         string     `json:"aiPromptModel"`
+	AIPromptFallback      string     `json:"aiPromptFallback"` // "fallback" (default), "skip"
 	Enabled               bool       `json:"enabled"`
 	CreatedAt       time.Time  `json:"createdAt"`
 }
@@ -64,6 +68,9 @@ func SaveHostingTask(task *HostingTask) error {
 	if task.ConcurrencyPolicy == "" {
 		task.ConcurrencyPolicy = "self"
 	}
+	if task.AIPromptFallback == "" {
+		task.AIPromptFallback = "fallback"
+	}
 
 	var nextStr, lastStr sql.NullString
 	if task.NextRunTime != nil {
@@ -85,6 +92,10 @@ func SaveHostingTask(task *HostingTask) error {
 	if task.PreScriptInjectResult {
 		preScriptInjectResultInt = 1
 	}
+	aiPromptEnabledInt := 0
+	if task.AIPromptEnabled {
+		aiPromptEnabledInt = 1
+	}
 	enabledInt := 0
 	if task.Enabled {
 		enabledInt = 1
@@ -92,15 +103,17 @@ func SaveHostingTask(task *HostingTask) error {
 
 	if task.ID == 0 {
 		query := `INSERT INTO hosting_tasks (
-			name, workspace_uri, workspace_path, prompt, model_id, enable_goal,
+			name, workspace_uri, workspace_path, prompt, model_id, execution_model_id, enable_goal,
 			schedule_type, interval_seconds, daily_time, next_run_time, last_run_time,
-			last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result, concurrency_policy, enabled
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+			last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result,
+			concurrency_policy, ai_prompt_enabled, ai_prompt_model, ai_prompt_fallback, enabled
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		res, err := GlobalDB.Exec(
 			query,
-			task.Name, task.WorkspaceURI, task.WorkspacePath, task.Prompt, task.ModelID, enableGoalInt,
+			task.Name, task.WorkspaceURI, task.WorkspacePath, task.Prompt, task.ModelID, task.ExecutionModelID, enableGoalInt,
 			task.ScheduleType, task.IntervalSeconds, task.DailyTime, nextStr, lastStr,
-			task.LastCascadeID, task.LastStatus, preScriptEnabledInt, task.PreScript, preScriptInjectResultInt, task.ConcurrencyPolicy, enabledInt,
+			task.LastCascadeID, task.LastStatus, preScriptEnabledInt, task.PreScript, preScriptInjectResultInt,
+			task.ConcurrencyPolicy, aiPromptEnabledInt, task.AIPromptModel, task.AIPromptFallback, enabledInt,
 		)
 		if err != nil {
 			return err
@@ -112,15 +125,17 @@ func SaveHostingTask(task *HostingTask) error {
 	}
 
 	query := `UPDATE hosting_tasks SET
-		name = ?, workspace_uri = ?, workspace_path = ?, prompt = ?, model_id = ?, enable_goal = ?,
+		name = ?, workspace_uri = ?, workspace_path = ?, prompt = ?, model_id = ?, execution_model_id = ?, enable_goal = ?,
 		schedule_type = ?, interval_seconds = ?, daily_time = ?, next_run_time = ?,
-		pre_script_enabled = ?, pre_script = ?, pre_script_inject_result = ?, concurrency_policy = ?, enabled = ?
+		pre_script_enabled = ?, pre_script = ?, pre_script_inject_result = ?,
+		concurrency_policy = ?, ai_prompt_enabled = ?, ai_prompt_model = ?, ai_prompt_fallback = ?, enabled = ?
 		WHERE id = ?`
 	_, err := GlobalDB.Exec(
 		query,
-		task.Name, task.WorkspaceURI, task.WorkspacePath, task.Prompt, task.ModelID, enableGoalInt,
+		task.Name, task.WorkspaceURI, task.WorkspacePath, task.Prompt, task.ModelID, task.ExecutionModelID, enableGoalInt,
 		task.ScheduleType, task.IntervalSeconds, task.DailyTime, nextStr,
-		preScriptEnabledInt, task.PreScript, preScriptInjectResultInt, task.ConcurrencyPolicy, enabledInt, task.ID,
+		preScriptEnabledInt, task.PreScript, preScriptInjectResultInt,
+		task.ConcurrencyPolicy, aiPromptEnabledInt, task.AIPromptModel, task.AIPromptFallback, enabledInt, task.ID,
 	)
 	return err
 }
@@ -129,14 +144,15 @@ func scanHostingTask(scanner interface {
 	Scan(dest ...interface{}) error
 }) (*HostingTask, error) {
 	var task HostingTask
-	var enableGoalInt, preScriptEnabledInt, preScriptInjectResultInt, enabledInt int
+	var enableGoalInt, preScriptEnabledInt, preScriptInjectResultInt, aiPromptEnabledInt, enabledInt int
 	var nextStr, lastStr sql.NullString
 	var createdAtStr string
 
 	err := scanner.Scan(
 		&task.ID, &task.Name, &task.WorkspaceURI, &task.WorkspacePath, &task.Prompt,
-		&task.ModelID, &enableGoalInt, &task.ScheduleType, &task.IntervalSeconds, &task.DailyTime,
-		&nextStr, &lastStr, &task.LastCascadeID, &task.LastStatus, &preScriptEnabledInt, &task.PreScript, &preScriptInjectResultInt, &task.ConcurrencyPolicy, &enabledInt, &createdAtStr,
+		&task.ModelID, &task.ExecutionModelID, &enableGoalInt, &task.ScheduleType, &task.IntervalSeconds, &task.DailyTime,
+		&nextStr, &lastStr, &task.LastCascadeID, &task.LastStatus, &preScriptEnabledInt, &task.PreScript, &preScriptInjectResultInt,
+		&task.ConcurrencyPolicy, &aiPromptEnabledInt, &task.AIPromptModel, &task.AIPromptFallback, &enabledInt, &createdAtStr,
 	)
 	if err != nil {
 		return nil, err
@@ -145,8 +161,12 @@ func scanHostingTask(scanner interface {
 	task.EnableGoal = enableGoalInt == 1
 	task.PreScriptEnabled = preScriptEnabledInt == 1
 	task.PreScriptInjectResult = preScriptInjectResultInt == 1
+	task.AIPromptEnabled = aiPromptEnabledInt == 1
 	if task.ConcurrencyPolicy == "" {
 		task.ConcurrencyPolicy = "self"
+	}
+	if task.AIPromptFallback == "" {
+		task.AIPromptFallback = "fallback"
 	}
 	task.Enabled = enabledInt == 1
 
@@ -168,9 +188,10 @@ func scanHostingTask(scanner interface {
 	return &task, nil
 }
 
-const hostingTaskSelectCols = `id, name, workspace_uri, workspace_path, prompt, model_id, enable_goal,
+const hostingTaskSelectCols = `id, name, workspace_uri, workspace_path, prompt, model_id, execution_model_id, enable_goal,
 	schedule_type, interval_seconds, daily_time, next_run_time, last_run_time,
-	last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result, concurrency_policy, enabled, created_at`
+	last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result,
+	concurrency_policy, ai_prompt_enabled, ai_prompt_model, ai_prompt_fallback, enabled, created_at`
 
 // ListHostingTasks 返回全部悠闲托管任务列表（按 ID 倒序）。
 func ListHostingTasks() ([]HostingTask, error) {

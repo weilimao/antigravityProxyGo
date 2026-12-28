@@ -16,6 +16,9 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 	if strings.HasPrefix(channel, "hosting:mcp:") {
 		return a.handleHostingMCPIPC(channel, args)
 	}
+	if strings.HasPrefix(channel, "hosting:prompt:") {
+		return a.handleHostingPromptIPC(channel, args)
+	}
 
 	marshalResponse := func(val interface{}) (string, error) {
 		b, err := json.Marshal(val)
@@ -60,16 +63,17 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 		if a.hostingClient == nil {
 			a.hostingClient = hosting.NewHubClient()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		models, err := a.hostingClient.ListModels(ctx)
+		catalog, err := a.hostingClient.GetModelCatalog(ctx)
 		if err != nil {
 			data, _ := marshalResponse(map[string]interface{}{"success": false, "error": err.Error(), "models": []hosting.ModelOption{}})
 			return data, true, nil
 		}
 		data, _ := marshalResponse(map[string]interface{}{
 			"success": true,
-			"models":  models,
+			"models":  catalog.Models,
+			"catalog": catalog,
 		})
 		return data, true, nil
 
@@ -96,6 +100,7 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			WorkspacePath         string `json:"workspacePath"`
 			Prompt                string `json:"prompt"`
 			ModelID               string `json:"modelId"`
+			ExecutionModelID      string `json:"executionModelId"`
 			EnableGoal            bool   `json:"enableGoal"`
 			ScheduleType          string `json:"scheduleType"`
 			IntervalSeconds       int    `json:"intervalSeconds"`
@@ -104,6 +109,9 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			PreScript             string `json:"preScript"`
 			PreScriptInjectResult bool   `json:"preScriptInjectResult"`
 			ConcurrencyPolicy     string `json:"concurrencyPolicy"`
+			AIPromptEnabled       bool   `json:"aiPromptEnabled"`
+			AIPromptModel         string `json:"aiPromptModel"`
+			AIPromptFallback      string `json:"aiPromptFallback"`
 			Enabled               bool   `json:"enabled"`
 		}
 		if len(args) > 0 {
@@ -154,6 +162,22 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			return data, true, nil
 		}
 		payload.ConcurrencyPolicy = hosting.NormalizeConcurrencyPolicy(payload.ConcurrencyPolicy)
+		if !hosting.IsValidAIPromptFallback(payload.AIPromptFallback) {
+			data, _ := marshalResponse(map[string]interface{}{"success": false, "error": "无效的 AI 编排失败策略，仅支持 fallback / skip"})
+			return data, true, nil
+		}
+		payload.AIPromptFallback = hosting.NormalizeAIPromptFallback(payload.AIPromptFallback)
+		payload.AIPromptModel = strings.TrimSpace(payload.AIPromptModel)
+		if payload.AIPromptEnabled && payload.AIPromptModel == "" {
+			data, _ := marshalResponse(map[string]interface{}{"success": false, "error": "启用 AI 动态生成派发指令时请选择推理模型"})
+			return data, true, nil
+		}
+
+		payload.ModelID = strings.TrimSpace(payload.ModelID)
+		payload.ExecutionModelID = strings.TrimSpace(payload.ExecutionModelID)
+		if payload.ModelID == "" {
+			payload.ExecutionModelID = ""
+		}
 
 		task := db.HostingTask{
 			ID:                    payload.ID,
@@ -161,7 +185,8 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			WorkspaceURI:          canonicalURI,
 			WorkspacePath:         localPath,
 			Prompt:                strings.TrimSpace(payload.Prompt),
-			ModelID:               strings.TrimSpace(payload.ModelID),
+			ModelID:               payload.ModelID,
+			ExecutionModelID:      payload.ExecutionModelID,
 			EnableGoal:            payload.EnableGoal,
 			ScheduleType:          payload.ScheduleType,
 			IntervalSeconds:       payload.IntervalSeconds,
@@ -170,6 +195,9 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			PreScript:             payload.PreScript,
 			PreScriptInjectResult: payload.PreScriptInjectResult,
 			ConcurrencyPolicy:     payload.ConcurrencyPolicy,
+			AIPromptEnabled:       payload.AIPromptEnabled,
+			AIPromptModel:         payload.AIPromptModel,
+			AIPromptFallback:      payload.AIPromptFallback,
 			Enabled:               payload.Enabled,
 		}
 

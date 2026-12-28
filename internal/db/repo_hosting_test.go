@@ -248,7 +248,54 @@ func TestRepoHosting_LegacySchemaMigration(t *testing.T) {
 	if tasks[0].ConcurrencyPolicy != "self" {
 		t.Fatalf("expected migrated task concurrency_policy='self', got %q", tasks[0].ConcurrencyPolicy)
 	}
+	if tasks[0].ExecutionModelID != "" {
+		t.Fatalf("expected migrated task execution_model_id='', got %q", tasks[0].ExecutionModelID)
+	}
 	defer func() {
 		_ = DeleteHostingTask(tasks[0].ID)
 	}()
+}
+
+func TestHostingTaskExecutionModel_CRUDAndLegacyMigration(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := InitDB(tmpDir); err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer CloseDB()
+
+	task := &HostingTask{
+		Name:             "Orchestrator Task",
+		WorkspaceURI:     "file:///e:/GPT/orch-proj",
+		WorkspacePath:    `e:\GPT\orch-proj`,
+		Prompt:           "Run refactor",
+		ModelID:          "MODEL_PLACEHOLDER_M402",
+		ExecutionModelID: "MODEL_PLACEHOLDER_M669",
+		EnableGoal:       true,
+		ScheduleType:     "interval",
+		IntervalSeconds:  1800,
+		Enabled:          true,
+	}
+	if err := SaveHostingTask(task); err != nil {
+		t.Fatalf("SaveHostingTask insert failed: %v", err)
+	}
+	defer func() {
+		_ = DeleteHostingTask(task.ID)
+	}()
+
+	got, err := GetHostingTask(task.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetHostingTask failed: got=%+v err=%v", got, err)
+	}
+	if got.ModelID != "MODEL_PLACEHOLDER_M402" || got.ExecutionModelID != "MODEL_PLACEHOLDER_M669" {
+		t.Fatalf("unexpected model/executor roundtrip: %+v", got)
+	}
+
+	got.ExecutionModelID = ""
+	if err := SaveHostingTask(got); err != nil {
+		t.Fatalf("SaveHostingTask update clear executor failed: %v", err)
+	}
+	after, err := GetHostingTask(task.ID)
+	if err != nil || after == nil || after.ExecutionModelID != "" {
+		t.Fatalf("expected cleared execution_model_id, got %+v err=%v", after, err)
+	}
 }

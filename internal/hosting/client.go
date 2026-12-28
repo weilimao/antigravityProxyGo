@@ -148,41 +148,11 @@ func buildModelOrAlias(modelID string) map[string]any {
 }
 
 func (c *HubClient) fetchUserStatusModels(ctx context.Context, inst *HubInstance) (defaultID string, models []ModelOption, err error) {
-	var resp struct {
-		UserStatus struct {
-			CascadeModelConfigData struct {
-				DefaultOverrideModelConfig struct {
-					ModelOrAlias modelOrAliasJSON `json:"modelOrAlias"`
-				} `json:"defaultOverrideModelConfig"`
-				ClientModelConfigs []struct {
-					Label        string           `json:"label"`
-					ModelOrAlias modelOrAliasJSON `json:"modelOrAlias"`
-				} `json:"clientModelConfigs"`
-			} `json:"cascadeModelConfigData"`
-		} `json:"userStatus"`
-	}
-	if err := c.doRPC(ctx, inst, "GetUserStatus", map[string]any{}, &resp); err != nil {
+	catalog, err := c.fetchUserStatusCatalog(ctx, inst, false)
+	if err != nil {
 		return "", nil, err
 	}
-
-	defaultID = resp.UserStatus.CascadeModelConfigData.DefaultOverrideModelConfig.ModelOrAlias.firstID()
-	configs := resp.UserStatus.CascadeModelConfigData.ClientModelConfigs
-	models = make([]ModelOption, 0, len(configs))
-	for _, cfg := range configs {
-		id := cfg.ModelOrAlias.firstID()
-		if id == "" {
-			continue
-		}
-		models = append(models, ModelOption{
-			Label:   cfg.Label,
-			ModelID: id,
-			Alias:   cfg.ModelOrAlias.Alias,
-		})
-	}
-	if defaultID == "" && len(models) > 0 {
-		defaultID = models[0].ModelID
-	}
-	return defaultID, models, nil
+	return catalog.DefaultModelID, catalog.Models, nil
 }
 
 // ListModels 查询 Antigravity 客户端当前配置的可用模型列表。
@@ -233,6 +203,11 @@ func (c *HubClient) GetGoalSlashCommand(ctx context.Context, inst *HubInstance, 
 
 // DispatchGoalTask 向 Antigravity 桌面端指定工作区创建新会话并派发任务（支持原生 /goal 长程托管）。
 func (c *HubClient) DispatchGoalTask(ctx context.Context, workspaceURI, prompt, modelID string, enableGoal bool) (string, error) {
+	return c.DispatchGoalTaskWithExecutor(ctx, workspaceURI, prompt, modelID, "", enableGoal)
+}
+
+// DispatchGoalTaskWithExecutor 支持在 SendUserCascadeMessage 中携带可选 planExecuteConfig.executionModel，用于自定义 Orchestrator 规划器与执行器组合。
+func (c *HubClient) DispatchGoalTaskWithExecutor(ctx context.Context, workspaceURI, prompt, modelID, executionModelID string, enableGoal bool) (string, error) {
 	inst, err := c.DiscoverHub(ctx)
 	if err != nil {
 		return "", err
@@ -308,18 +283,25 @@ func (c *HubClient) DispatchGoalTask(ctx context.Context, workspaceURI, prompt, 
 	}
 
 	// 3. SendUserCascadeMessage 触发 Agent 自动执行
+	plannerConfig := map[string]any{
+		"requestedModel": buildModelOrAlias(resolvedModel),
+		"conversational": map[string]any{
+			"agenticMode": true,
+			"plannerMode": "CONVERSATIONAL_PLANNER_MODE_DEFAULT",
+		},
+	}
+	resolvedExecutor := strings.TrimSpace(executionModelID)
+	if resolvedExecutor != "" {
+		plannerConfig["planExecuteConfig"] = map[string]any{
+			"executionModel": resolvedExecutor,
+		}
+	}
 	sendReq := map[string]any{
 		"metadata":  map[string]any{"ideName": "antigravity"},
 		"cascadeId": startResp.CascadeID,
 		"items":     items,
 		"cascadeConfig": map[string]any{
-			"plannerConfig": map[string]any{
-				"requestedModel": buildModelOrAlias(resolvedModel),
-				"conversational": map[string]any{
-					"agenticMode": true,
-					"plannerMode": "CONVERSATIONAL_PLANNER_MODE_DEFAULT",
-				},
-			},
+			"plannerConfig": plannerConfig,
 			"executorConfig": map[string]any{
 				"enableTasks": true,
 			},

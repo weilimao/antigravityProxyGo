@@ -5,20 +5,22 @@
  * NVIDIA/Other/自定义上游封面"无额度限制"/"无统一配额"气泡分流;loadAccountQuota async
  * 经 quota:fetch 探活并落 quotaCache + quotaLoadingState,含 NVIDIA 冷却短路 + 在途去重。
  * 依赖 state/i18n/ipcRenderer;复用 accountCardHelpers 的 renderNvidiaAccountQuota /
- * getRelativeResetTime / formatCooldownTime,以及 aggregateQuotaUI 的 updateAggregateQuotaUI
- * (配额刷新后聚合面板联动重算)。岗位 hub:accountsRenderer,triggerTestModal 经 hub re-export 调 loadAccountQuota。
+ * formatCooldownTime / escapeHtml,quotaResetUtils 的 formatQuotaResetDisplay,
+ * 以及 aggregateQuotaUI 的 updateAggregateQuotaUI (配额刷新后聚合面板联动重算)。
+ * 岗位 hub:accountsRenderer,triggerTestModal 经 hub re-export 调 loadAccountQuota。
  */
 import { ipcRenderer, shell } from '../shared/ipc';
 import state from './dashboardState';
 import i18n from '../shared/i18n';
-import { renderNvidiaAccountQuota, renderGrokAccountQuota, renderWorkBuddyAccountQuota, renderOpenCodeAccountQuota, isDomesticWorkBuddyAccount, getRelativeResetTime, formatCooldownTime } from './accountCardHelpers';
+import { renderNvidiaAccountQuota, renderGrokAccountQuota, renderWorkBuddyAccountQuota, renderOpenCodeAccountQuota, isDomesticWorkBuddyAccount, formatCooldownTime, escapeHtml } from './accountCardHelpers';
 import { updateAggregateQuotaUI } from './aggregateQuotaUI';
 import { resolveBucketPercent, formatQuotaPercent } from './quotaPercentUtils';
+import { formatQuotaResetDisplay } from './quotaResetUtils';
 import { getCoveredBucketIdSet } from './bankedResetUtils';
 import { renderBankedResetsSection } from './bankedResetSection';
 
 // 构建单个配额进度条 DOM 行（供分组与非分组路径复用）
-function createQuotaBarRow(b: any, resetStr: string | null, rowClass: string): HTMLDivElement {
+function createQuotaBarRow(b: any, resetStr: string | null, rowClass: string, resetTitle: string | null = null): HTMLDivElement {
     const pct = resolveBucketPercent(b);
     const pctText = formatQuotaPercent(pct);
     const barColor = pct > 50
@@ -27,17 +29,23 @@ function createQuotaBarRow(b: any, resetStr: string | null, rowClass: string): H
             ? 'bg-amber-400'
             : 'bg-red-500';
 
+    const safeModelId = escapeHtml(String(b.modelId || ''));
+    const safeResetTitle = resetTitle ? escapeHtml(resetTitle) : '';
+    const resetHtml = resetStr
+        ? `<span class="text-[9px] text-outline/50 mt-0.5 truncate"${safeResetTitle ? ` title="${safeResetTitle}"` : ''}>${escapeHtml(resetStr)}</span>`
+        : '';
+
     const row = document.createElement('div');
     row.className = rowClass;
     row.innerHTML = `
         <div class="flex justify-between items-center">
-            <span class="text-[10px] text-outline dark:text-outline-variant truncate max-w-[70%]" title="${b.modelId}">${b.modelId}</span>
+            <span class="text-[10px] text-outline dark:text-outline-variant truncate max-w-[70%]" title="${safeModelId}">${safeModelId}</span>
             <span class="text-[10px] font-bold text-on-surface dark:text-white">${pctText}%</span>
         </div>
         <div class="h-1.5 bg-outline-variant/20 dark:bg-white/10 rounded-full overflow-hidden">
             <div class="h-full ${barColor} rounded-full transition-all duration-700" style="width: ${pctText}%"></div>
         </div>
-        ${resetStr ? `<span class="text-[9px] text-outline/50 mt-0.5">${resetStr}</span>` : ''}
+        ${resetHtml}
     `;
     return row;
 }
@@ -171,10 +179,15 @@ export function renderQuotaBars(containerEl: HTMLElement | null, buckets: any[],
             groupContainer.appendChild(groupTitle);
 
             groupBuckets.forEach(b => {
-                const resetStr = b.resetTime
-                    ? getRelativeResetTime(b.resetTime)
-                    : null;
-                groupContainer.appendChild(createQuotaBarRow(b, resetStr, 'flex flex-col gap-0.5 mt-1'));
+                const resetInfo = formatQuotaResetDisplay(b.resetTime, dict, isZH);
+                groupContainer.appendChild(
+                    createQuotaBarRow(
+                        b,
+                        resetInfo ? resetInfo.text : null,
+                        'flex flex-col gap-0.5 mt-1',
+                        resetInfo ? resetInfo.title : null
+                    )
+                );
             });
 
             containerEl.appendChild(groupContainer);

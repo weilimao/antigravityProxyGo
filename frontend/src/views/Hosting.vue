@@ -207,6 +207,14 @@
                     <span v-if="task.preScriptInjectResult" class="opacity-80">· {{ t('hostingPreScriptInjectBadge') }}</span>
                   </span>
                   <span
+                    v-if="task.aiPromptEnabled"
+                    class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold bg-violet-500/10 text-violet-700 dark:text-violet-300 border border-violet-500/25"
+                    :title="task.aiPromptModel ? `${t('hostingAIPromptToggle')} · ${task.aiPromptModel}` : t('hostingAIPromptToggle')"
+                  >
+                    <span class="material-symbols-outlined text-[12px]">auto_awesome</span>
+                    <span>{{ t('hostingAIPromptBadge') }}</span>
+                  </span>
+                  <span
                     v-if="task.concurrencyPolicy === 'allow'"
                     class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
                     :title="t('hostingConcurrencyHintAllow')"
@@ -221,8 +229,8 @@
                     <span>{{ t('hostingConcurrencyBadgeWorkspace') }}</span>
                   </span>
                 </div>
-                <div class="text-[11px] text-outline dark:text-slate-400 mt-1 truncate max-w-[160px]" :title="task.modelId || t('hostingModelDefault')">
-                  {{ modelDisplayName(task.modelId) }}
+                <div class="text-[11px] text-outline dark:text-slate-400 mt-1 truncate max-w-[200px]" :title="modelDisplayInfo(task).title">
+                  {{ modelDisplayInfo(task).label }}
                 </div>
               </td>
               <td class="p-3.5 align-top">
@@ -317,6 +325,7 @@
       :task="editingTask"
       :workspaces="workspaces"
       :models="models"
+      :modelCatalog="modelCatalog"
       :loadingWorkspaces="loadingWorkspaces"
       :saving="savingTask"
       @close="modalVisible = false"
@@ -340,7 +349,7 @@ import HostingMCPModal from '../components/modals/HostingMCPModal.vue';
 import HostingTaskModal from '../components/modals/HostingTaskModal.vue';
 import i18n from '../shared/i18n';
 import { ipcRenderer } from '../shared/ipc';
-import type { HostingMCPStatusInfo, HostingRunLog, HostingTask, HubStatus, ModelOption, WorkspaceProject } from '../types/hosting';
+import type { HostingMCPStatusInfo, HostingRunLog, HostingTask, HubStatus, ModelCatalog, ModelOption, WorkspaceProject } from '../types/hosting';
 import state from '../ui/dashboardState';
 import {
   formatHostingSchedule as formatSchedule,
@@ -348,6 +357,7 @@ import {
   statusBadgeClass,
   statusText,
 } from '../ui/hostingHelpers';
+import { buildHostingMenuModel, resolveHostingModelDisplay } from '../ui/hostingModelGroups';
 
 const t = (key: string) => {
   const dict = i18n[state.currentLanguage || 'zh'] || i18n.zh;
@@ -357,6 +367,8 @@ const t = (key: string) => {
 const hubStatus = ref<HubStatus>({ online: false, port: 0, pid: 0, version: '', userEmail: '' });
 const workspaces = ref<WorkspaceProject[]>([]);
 const models = ref<ModelOption[]>([]);
+const modelCatalog = ref<ModelCatalog | null>(null);
+const hostingMenuModel = computed(() => buildHostingMenuModel(models.value, modelCatalog.value));
 const tasks = ref<HostingTask[]>([]);
 const logs = ref<HostingRunLog[]>([]);
 const logsTotal = ref(0);
@@ -412,6 +424,9 @@ async function fetchWorkspacesAndModels() {
     }
     if (modelRes?.success && Array.isArray(modelRes.models)) {
       models.value = modelRes.models;
+    }
+    if (modelRes?.success && modelRes.catalog) {
+      modelCatalog.value = modelRes.catalog as ModelCatalog;
     }
   } finally {
     loadingWorkspaces.value = false;
@@ -574,10 +589,8 @@ function isWorkspaceOpen(p: string): boolean {
   return workspaces.value.some((w) => w.isOpen && w.path.toLowerCase() === norm);
 }
 
-function modelDisplayName(modelId: string): string {
-  if (!modelId) return t('hostingModelDefault');
-  const found = models.value.find((m) => m.modelId === modelId);
-  return found ? found.label : modelId;
+function modelDisplayInfo(task: HostingTask) {
+  return resolveHostingModelDisplay(task.modelId, task.executionModelId, hostingMenuModel.value, t('hostingModelDefault'));
 }
 
 onMounted(() => {

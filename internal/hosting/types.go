@@ -42,9 +42,56 @@ type RegisteredProject struct {
 
 // ModelOption 表示 Antigravity 桌面端当前可用模型选项。
 type ModelOption struct {
-	Label   string `json:"label"`
-	ModelID string `json:"modelId"`
-	Alias   string `json:"alias,omitempty"`
+	Label                string `json:"label"`
+	ModelID              string `json:"modelId"`
+	Alias                string `json:"alias,omitempty"`
+	ModelKey             string `json:"modelKey,omitempty"`
+	TagTitle             string `json:"tagTitle,omitempty"`
+	TagDescription       string `json:"tagDescription,omitempty"`
+	ThinkingLevel        int    `json:"thinkingLevel,omitempty"`
+	IsOrchestratorPreset bool   `json:"isOrchestratorPreset,omitempty"`
+}
+
+// ModelVariant 表示某个模型族下的单个思考深度变体。
+type ModelVariant struct {
+	ModelID             string `json:"modelId"`
+	Alias               string `json:"alias,omitempty"`
+	ModelKey            string `json:"modelKey,omitempty"`
+	Label               string `json:"label"`
+	ThinkingSuffix      string `json:"thinkingSuffix"`
+	ThinkingDisplayName string `json:"thinkingDisplayName"`
+	ThinkingLevel       int    `json:"thinkingLevel,omitempty"`
+	TagTitle            string `json:"tagTitle,omitempty"`
+	TagDescription      string `json:"tagDescription,omitempty"`
+}
+
+// ModelGroup 表示按模型族聚合后的模型选项及可选思考深度列表。
+type ModelGroup struct {
+	GroupKey         string         `json:"groupKey"`
+	DisplayName      string         `json:"displayName"`
+	TagTitle         string         `json:"tagTitle,omitempty"`
+	TagDescription   string         `json:"tagDescription,omitempty"`
+	DefaultVariantID string         `json:"defaultVariantId,omitempty"`
+	Variants         []ModelVariant `json:"variants"`
+}
+
+// OrchestratorCatalog 描述 Orchestrator 模式的预设枚举、动态执行器及可组合规划器模型族。
+type OrchestratorCatalog struct {
+	ExecutorModelID       string        `json:"executorModelId,omitempty"`
+	ExecutorLabel         string        `json:"executorLabel,omitempty"`
+	Presets               []ModelOption `json:"presets"`
+	Planners              []ModelGroup  `json:"planners"`
+	DefaultPlannerModelID string        `json:"defaultPlannerModelId,omitempty"`
+	Source                string        `json:"source"`
+}
+
+// ModelCatalog 描述从 Antigravity Hub 聚合得到的完整模型目录（同时保留扁平列表兼容旧调用方）。
+type ModelCatalog struct {
+	DefaultModelID string              `json:"defaultModelId,omitempty"`
+	Models         []ModelOption       `json:"models"`
+	Groups         []ModelGroup        `json:"groups"`
+	Ungrouped      []ModelOption       `json:"ungrouped"`
+	Orchestrator   OrchestratorCatalog `json:"orchestrator"`
 }
 
 // CascadeSummary 表示从 GetAllCascadeTrajectories 解析出的会话摘要。

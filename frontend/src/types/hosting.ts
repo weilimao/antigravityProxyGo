@@ -22,9 +22,54 @@ export interface ModelOption {
   label: string;
   modelId: string;
   alias?: string;
+  modelKey?: string;
+  tagTitle?: string;
+  tagDescription?: string;
+  thinkingLevel?: number;
+  isOrchestratorPreset?: boolean;
+}
+
+export interface ModelVariant {
+  modelId: string;
+  alias?: string;
+  modelKey?: string;
+  label: string;
+  thinkingSuffix: string;
+  thinkingDisplayName: string;
+  thinkingLevel?: number;
+  tagTitle?: string;
+  tagDescription?: string;
+}
+
+export interface ModelGroup {
+  groupKey: string;
+  displayName: string;
+  tagTitle?: string;
+  tagDescription?: string;
+  defaultVariantId?: string;
+  variants: ModelVariant[];
+}
+
+export interface OrchestratorCatalog {
+  executorModelId?: string;
+  executorLabel?: string;
+  presets: ModelOption[];
+  planners: ModelGroup[];
+  defaultPlannerModelId?: string;
+  source: string;
+}
+
+export interface ModelCatalog {
+  defaultModelId?: string;
+  models: ModelOption[];
+  groups: ModelGroup[];
+  ungrouped: ModelOption[];
+  orchestrator: OrchestratorCatalog;
 }
 
 export type HostingConcurrencyPolicy = 'self' | 'allow' | 'workspace';
+
+export type HostingAIPromptFallback = 'fallback' | 'skip';
 
 export interface HostingTask {
   id: number;
@@ -33,6 +78,7 @@ export interface HostingTask {
   workspacePath: string;
   prompt: string;
   modelId: string;
+  executionModelId?: string;
   enableGoal: boolean;
   scheduleType: 'interval' | 'daily';
   intervalSeconds: number;
@@ -45,8 +91,17 @@ export interface HostingTask {
   preScript: string;
   preScriptInjectResult: boolean;
   concurrencyPolicy?: HostingConcurrencyPolicy;
+  aiPromptEnabled?: boolean;
+  aiPromptModel?: string;
+  aiPromptFallback?: HostingAIPromptFallback;
   enabled: boolean;
   createdAt?: string;
+}
+
+export interface AIPromptPreviewResult {
+  prompt: string;
+  model: string;
+  durationMs: number;
 }
 
 export interface PreScriptTestResult {

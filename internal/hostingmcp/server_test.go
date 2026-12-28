@@ -366,3 +366,78 @@ func TestMCPStdioBridge(t *testing.T) {
 		t.Fatalf("expected hosting_set_prescript in tools/list output, got %s", lines[1])
 	}
 }
+
+func TestMCPTools_SaveTaskExecutionModel(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := db.InitDB(tmpDir); err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer db.CloseDB()
+
+	svc := newStubHostingService()
+	d := NewDispatcher(svc, "1.10.1")
+
+	saveRaw, _, err := d.HandleRaw(context.Background(), []byte(`{
+		"jsonrpc":"2.0",
+		"id":10,
+		"method":"tools/call",
+		"params":{
+			"name":"hosting_save_task",
+			"arguments":{
+				"name":"Orch MCP Task",
+				"workspacePath":"e:\\GPT\\demo",
+				"prompt":"Check issues",
+				"modelId":"MODEL_PLACEHOLDER_M402",
+				"executionModelId":"MODEL_PLACEHOLDER_M669"
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("hosting_save_task failed: %v", err)
+	}
+	if !strings.Contains(string(saveRaw), "MODEL_PLACEHOLDER_M669") {
+		t.Fatalf("expected saved executionModelId in response, got %s", string(saveRaw))
+	}
+
+	tasks, err := db.ListHostingTasks()
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got len=%d err=%v", len(tasks), err)
+	}
+	defer func() {
+		_ = db.DeleteHostingTask(tasks[0].ID)
+	}()
+	if tasks[0].ModelID != "MODEL_PLACEHOLDER_M402" || tasks[0].ExecutionModelID != "MODEL_PLACEHOLDER_M669" {
+		t.Fatalf("unexpected persisted task: %+v", tasks[0])
+	}
+
+	// Updating without executionModelId preserves previous value
+	_, _, err = d.HandleRaw(context.Background(), []byte(
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"hosting_save_task","arguments":{"id":`+
+			strings.TrimSpace(jsonInt64(tasks[0].ID))+`,"prompt":"Updated prompt"}}}`,
+	))
+	if err != nil {
+		t.Fatalf("hosting_save_task update failed: %v", err)
+	}
+	got, _ := db.GetHostingTask(tasks[0].ID)
+	if got.ExecutionModelID != "MODEL_PLACEHOLDER_M669" {
+		t.Fatalf("expected omitted executionModelId to be preserved, got %q", got.ExecutionModelID)
+	}
+
+	// Clearing modelId automatically clears executionModelId
+	_, _, err = d.HandleRaw(context.Background(), []byte(
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"hosting_save_task","arguments":{"id":`+
+			strings.TrimSpace(jsonInt64(tasks[0].ID))+`,"modelId":""}}}`,
+	))
+	if err != nil {
+		t.Fatalf("hosting_save_task clear modelId failed: %v", err)
+	}
+	gotCleared, _ := db.GetHostingTask(tasks[0].ID)
+	if gotCleared.ModelID != "" || gotCleared.ExecutionModelID != "" {
+		t.Fatalf("expected cleared modelId and executionModelId, got %+v", gotCleared)
+	}
+}
+
+func jsonInt64(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}

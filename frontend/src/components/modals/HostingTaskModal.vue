@@ -122,21 +122,19 @@
               </div>
             </div>
 
-            <!-- 指定执行模型（独占整行，避免长名称截断） -->
+            <!-- 指定执行模型（独占整行，分组与 Orchestrator 级联选择） -->
             <div>
               <label class="block text-[11.5px] font-bold text-outline dark:text-outline-variant mb-1.5">
                 {{ t('hostingLabelModel') }}
               </label>
-              <select
-                v-model="form.modelId"
-                :title="selectedModelTitle"
-                class="w-full px-3.5 py-2 bg-slate-50 dark:bg-[#141928] border border-outline-variant/40 rounded-xl text-[12.5px] text-on-surface dark:text-white focus:outline-none focus:border-primary cursor-pointer"
-              >
-                <option value="">{{ t('hostingModelDefault') }}</option>
-                <option v-for="m in models" :key="m.modelId" :value="m.modelId">
-                  {{ m.label }} ({{ m.modelId }})
-                </option>
-              </select>
+              <HostingModelSelector
+                :model-id="form.modelId"
+                :execution-model-id="form.executionModelId"
+                :models="models"
+                :catalog="modelCatalog"
+                :default-label="t('hostingModelDefault')"
+                @select="onSelectModel"
+              />
             </div>
 
             <!-- 调度周期配置 -->
@@ -220,6 +218,7 @@
               :prompt="form.prompt"
               :noTopBorder="true"
               :fillHeight="true"
+              @update:testResult="preScriptTestResult = $event"
             />
 
             <!-- 接收前置脚本返回结果派发给会话选项 -->
@@ -246,9 +245,24 @@
 
           <!-- 右栏：派发任务指令 Prompt（独占整列） -->
           <div class="p-5 flex flex-col min-h-[280px] xl:min-h-0 xl:overflow-y-auto border-t xl:border-t-0 xl:border-l border-outline-variant/25 lg:col-span-2 xl:col-span-1">
+            <HostingAIPromptConfig
+              v-model:enabled="form.aiPromptEnabled"
+              v-model:model="form.aiPromptModel"
+              v-model:fallback="form.aiPromptFallback"
+              :taskName="form.name"
+              :workspaceUri="selectedWorkspaceUri === '__manual__' ? '' : form.workspaceUri"
+              :workspacePath="form.workspacePath"
+              :enableGoal="form.enableGoal"
+              :prompt="form.prompt"
+              :preScriptEnabled="form.preScriptEnabled"
+              :preScriptInjectResult="form.preScriptInjectResult"
+              :preScriptTestResult="preScriptTestResult"
+              @apply-preview="form.prompt = $event"
+            />
+
             <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5 shrink-0">
               <label class="block text-[11.5px] font-bold text-outline dark:text-outline-variant">
-                {{ t('hostingLabelPrompt') }}
+                {{ form.aiPromptEnabled ? t('hostingPromptBaseLabel') : t('hostingLabelPrompt') }}
                 <span v-if="!(form.preScriptEnabled && form.preScriptInjectResult)" class="text-red-500">*</span>
               </label>
               <div class="flex items-center gap-2 text-[11px]">
@@ -272,8 +286,8 @@
             <textarea
               v-model="form.prompt"
               rows="12"
-              :placeholder="t('hostingPlaceholderPrompt')"
-              class="w-full flex-1 min-h-[240px] xl:min-h-0 resize-y xl:resize-none px-3.5 py-2.5 bg-slate-50 dark:bg-[#141928] border border-outline-variant/40 rounded-xl text-[12.5px] text-on-surface dark:text-white focus:outline-none focus:border-primary leading-relaxed"
+              :placeholder="form.aiPromptEnabled ? t('hostingPlaceholderPromptBase') : t('hostingPlaceholderPrompt')"
+              class="w-full flex-1 min-h-[180px] xl:min-h-0 resize-y xl:resize-none px-3.5 py-2.5 bg-slate-50 dark:bg-[#141928] border border-outline-variant/40 rounded-xl text-[12.5px] text-on-surface dark:text-white focus:outline-none focus:border-primary leading-relaxed"
             ></textarea>
           </div>
         </div>
@@ -303,9 +317,11 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import type { HostingConcurrencyPolicy, HostingTask, ModelOption, WorkspaceProject } from '../../types/hosting';
+import type { HostingAIPromptFallback, HostingConcurrencyPolicy, HostingTask, ModelCatalog, ModelOption, PreScriptTestResult, WorkspaceProject } from '../../types/hosting';
 import i18n from '../../shared/i18n';
 import state from '../../ui/dashboardState';
+import HostingAIPromptConfig from '../hosting/HostingAIPromptConfig.vue';
+import HostingModelSelector from '../hosting/HostingModelSelector.vue';
 import HostingPreScriptEditor from '../hosting/HostingPreScriptEditor.vue';
 
 const props = defineProps<{
@@ -313,6 +329,7 @@ const props = defineProps<{
   task: HostingTask | null;
   workspaces: WorkspaceProject[];
   models: ModelOption[];
+  modelCatalog?: ModelCatalog | null;
   loadingWorkspaces: boolean;
   saving: boolean;
 }>();
@@ -343,6 +360,7 @@ const form = ref({
   workspacePath: '',
   prompt: '',
   modelId: '',
+  executionModelId: '',
   enableGoal: true,
   scheduleType: 'interval' as 'interval' | 'daily',
   dailyTime: '02:00',
@@ -350,18 +368,16 @@ const form = ref({
   preScript: '',
   preScriptInjectResult: false,
   concurrencyPolicy: 'self' as HostingConcurrencyPolicy,
+  aiPromptEnabled: false,
+  aiPromptModel: '',
+  aiPromptFallback: 'fallback' as HostingAIPromptFallback,
   enabled: true,
 });
 
 const intervalMinutes = ref(60);
 const selectedWorkspaceUri = ref('');
 const errorMsg = ref('');
-
-const selectedModelTitle = computed(() => {
-  if (!form.value.modelId) return t('hostingModelDefault');
-  const found = props.models.find((m) => m.modelId === form.value.modelId);
-  return found ? `${found.label} (${found.modelId})` : form.value.modelId;
-});
+const preScriptTestResult = ref<PreScriptTestResult | null>(null);
 
 const concurrencyPolicyHint = computed(() => {
   if (form.value.concurrencyPolicy === 'allow') return t('hostingConcurrencyHintAllow');
@@ -374,6 +390,7 @@ watch(
   ([vis, task]) => {
     if (!vis) return;
     errorMsg.value = '';
+    preScriptTestResult.value = null;
     if (task) {
       form.value = {
         id: task.id,
@@ -382,6 +399,7 @@ watch(
         workspacePath: task.workspacePath,
         prompt: task.prompt,
         modelId: task.modelId || '',
+        executionModelId: task.modelId ? (task.executionModelId || '') : '',
         enableGoal: task.enableGoal,
         scheduleType: task.scheduleType || 'interval',
         dailyTime: task.dailyTime || '02:00',
@@ -389,6 +407,9 @@ watch(
         preScript: task.preScript || '',
         preScriptInjectResult: Boolean(task.preScriptInjectResult),
         concurrencyPolicy: (task.concurrencyPolicy === 'allow' || task.concurrencyPolicy === 'workspace' ? task.concurrencyPolicy : 'self') as HostingConcurrencyPolicy,
+        aiPromptEnabled: Boolean(task.aiPromptEnabled),
+        aiPromptModel: task.aiPromptModel || '',
+        aiPromptFallback: (task.aiPromptFallback === 'skip' ? 'skip' : 'fallback') as HostingAIPromptFallback,
         enabled: task.enabled,
       };
       intervalMinutes.value = Math.max(1, Math.round((task.intervalSeconds || 3600) / 60));
@@ -403,6 +424,7 @@ watch(
         workspacePath: firstWs ? firstWs.path : '',
         prompt: '请检查当前工作区工程中的所有待处理问题单、报错和未修复缺陷，制定完整修复计划并一次性全部修改并验证通过。',
         modelId: '',
+        executionModelId: '',
         enableGoal: true,
         scheduleType: 'interval',
         dailyTime: '02:00',
@@ -410,6 +432,9 @@ watch(
         preScript: '',
         preScriptInjectResult: false,
         concurrencyPolicy: 'self' as HostingConcurrencyPolicy,
+        aiPromptEnabled: false,
+        aiPromptModel: '',
+        aiPromptFallback: 'fallback' as HostingAIPromptFallback,
         enabled: true,
       };
       intervalMinutes.value = 60;
@@ -418,6 +443,11 @@ watch(
   },
   { immediate: true }
 );
+
+function onSelectModel(payload: { modelId: string; executionModelId: string }) {
+  form.value.modelId = payload.modelId;
+  form.value.executionModelId = payload.modelId ? payload.executionModelId : '';
+}
 
 function onSelectWorkspaceChange() {
   if (selectedWorkspaceUri.value === '__manual__') {
@@ -457,6 +487,10 @@ function handleSubmit() {
     errorMsg.value = '启用前置检查脚本时脚本内容不能为空';
     return;
   }
+  if (form.value.aiPromptEnabled && !form.value.aiPromptModel.trim()) {
+    errorMsg.value = '启用 AI 动态生成派发指令时请选择推理模型';
+    return;
+  }
 
   emit('save', {
     id: form.value.id,
@@ -465,6 +499,7 @@ function handleSubmit() {
     workspacePath: form.value.workspacePath.trim(),
     prompt: form.value.prompt.trim(),
     modelId: form.value.modelId,
+    executionModelId: form.value.modelId ? form.value.executionModelId : '',
     enableGoal: form.value.enableGoal,
     scheduleType: form.value.scheduleType,
     intervalSeconds: Math.max(60, Math.round((intervalMinutes.value || 60) * 60)),
@@ -473,6 +508,9 @@ function handleSubmit() {
     preScript: form.value.preScript,
     preScriptInjectResult: form.value.preScriptInjectResult,
     concurrencyPolicy: form.value.concurrencyPolicy,
+    aiPromptEnabled: form.value.aiPromptEnabled,
+    aiPromptModel: form.value.aiPromptModel.trim(),
+    aiPromptFallback: form.value.aiPromptFallback,
     enabled: form.value.enabled,
   });
 }
