@@ -1,21 +1,13 @@
-### v1.10.1 更新日志
+### v1.10.2 更新日志
 
-- **修复主子代理共享会话键导致超时自动压缩锚点被误删与活跃度污染**：
-  - **路由键与上下文状态键解耦**：保持 `routingKey` 按 `root_cascade_id` 归并，确保主对话、子代理与伴生请求继续同号粘性路由与收敛；新增 `ContextKeyForPayload`，对非伴生 Antigravity 子代理（含嵌套子孙代理）派生独立状态键 `<routingKey>:sub:<cascade8>`；
-  - **锚点与活跃度全面隔离**：`IdleCompactor` 的单会话锁、前缀锚点增删查及 `ActivityTracker` 活跃时间/输入 Token 记录统一按 `contextKey` 隔离，根治并发子代理增长后误删主对话压缩锚点、持续刷新活跃时间并引发主对话超限载荷（`> 1,048,576` tokens）直透上游报错 `HTTP 400`。
+- **重构「悠闲托管」模型选择器为三级级联菜单，并支持 Orchestrator 规划器/执行器组合**：
+  - **后端完整聚合模型目录与动态执行器提取**：新增 `internal/hosting/models.go`，完整解析本地 Hub `GetUserStatus` 的 `groupedModels`、`clientModelSorts`、`defaultOverrideModelConfig` 及可选 `orchestratorModelRoles`，并经 `GetAvailableModels` 动态提取 `plan-execute-config` 执行器枚举与思考档位（零硬编码内部枚举）；
+  - **三级级联界面与隐藏内部占位符 ID**：新增 `HostingModelSelector.vue` 与 `hostingModelGroups.ts`，对齐原生客户端层级结构（模型族 → 思考深度 `Low / Medium / High / Extra High`，`Orchestrator` → 规划模型 / 官方预设 → 思考深度），界面默认展示可读模型名并支持徽标与悬停技术 ID 提示，同时兼容回显已下线历史模型 ID；
+  - **全链路透传与平滑迁移**：`hosting_tasks` 表新增 `execution_model_id` 字段（带默认值与幂等 `ALTER TABLE` 升级），`DispatchGoalTaskWithExecutor` 仅在指定执行器时向 `SendUserCascadeMessage.cascadeConfig.plannerConfig` 附加 `planExecuteConfig.executionModel`；`hosting:models:list` 保留原 `models` 数组并透传 `catalog`，`hosting:tasks:save` 与 MCP `hosting_save_task` 同步支持可选 `executionModelId`。
 
-- **优化超时自动压缩摘要路由、最少活跃会话均衡分配与弹性超时**：
-  - **只读预演与防幽灵占号**：新增 `PreviewAssignAccount` 只读选号预演与 `UnbindSessionIfAccount` 条件解绑，避免摘要超时/取消提前写入无效会话绑定；摘要成功后主请求优先对齐同一账号，异常（429/冷却）时精准解绑旧号并自动切换；
-  - **最少活跃会话优先分配**：过滤 30 分钟过期条目后按「最少活跃会话数优先（空闲=0）+ 哈希打散」分配账号，提升多号并发负载均衡度；
-  - **大上下文弹性超时与真实错误码**：大上下文摘要自动放宽上游超时阈值，并将读流阶段超时/取消/中断准确映射为 `504` / `499` / `502`，消除误记 `HTTP 200`。
+- **新增「悠闲托管」派发前 AI 动态编排任务指令（本地中继回环）**：
+  - **独立编排与安全回退**：新增 `internal/hosting/promptgen.go` 与 `app_hosting_prompt_ipc.go`，支持在任务派发前基于任务需求、`/goal` 状态与前置脚本输出结果（自动截断保护与外层围栏剥离）经本地中继回环调用指定模型动态生成执行指令，独立 `60s` 超时控制并支持失败回退基础指令（`fallback`）或跳过本轮派发（`skip`）；
+  - **配置预览与持久化兼容**：`hosting_tasks` 新增 `ai_prompt_enabled`、`ai_prompt_model`、`ai_prompt_fallback` 三列及幂等升级，新增 `hosting:prompt:preview` IPC 与 `HostingAIPromptConfig.vue`（复用公共模型搜索组件并透传前置脚本试运行样本），MCP `hosting_save_task` 同步支持可选参数。
 
-- **修复号池配额感知投影倒挂问题**：
-  - **按模型家族聚合真实可用比例**：内存缓存各账号最近配额快照并按模型家族（`gemini` / `claude` / `argon` / `nvidia`）投影号池聚合剩余比例，同步应用于 `fetchAvailableModels`、`retrieveUserQuotaSummary` 及 `429` Mock 响应，消除单号低残值与归零模型解锁值并存导致的配额倒挂；
-  - **区分瞬态冷却与长周期耗尽**：仅短时限流/容量抖动（`<= 60s`）保留客户端原值，全池长周期耗尽时压低未使用的登录号非零残值，避免误判仍可切换。
-
-- **新增仪表盘「按会话消耗汇总」与表格内联汇总**：
-  - **数据库级会话聚合**：新增 `stats:session-summary` IPC 与 `db.QuerySessionStats`（补齐 `idx_req_logs_session_mode` 索引），隔离本地近 30 天与远端模式数据，避免仅依赖前端内存窗口导致长对话汇总失真；
-  - **交互式会话筛选与速览**：日志表格上方新增会话消耗汇总条，点击会话 ID 或筛选单一会话时置顶展示消耗金额、Token、缓存命中与请求次数，表格会话列支持内联累计指标与一键复制 ID。
-
-- **升级软件更新弹窗 Markdown 渲染体验**：
-  - **结构化更新日志展示**：新增安全内联/块级 Markdown 渲染器与专用排版样式（`markdown.css`），适当加宽更新弹窗并支持外链通过系统浏览器安全打开。
+- **优化账号配额条重置倒计时显示**：
+  - **追加具体本地刷新时间点与完整时间提示**：抽离 `frontend/src/ui/quotaResetUtils.ts`，在单账号配额条分组路径（Gemini / Claude / Argon）的相对倒计时后追加具体刷新时间点（当天显示 `今天 HH:mm`，非当天显示 `M月D日 HH:mm`，避免 `24:xx` 与 `NaN`），悬停显示含年份与秒的完整本地时间并对模型 ID 与提示文本补充 HTML 安全转义；非分组路径与既有相对时间工具保持零回归。
