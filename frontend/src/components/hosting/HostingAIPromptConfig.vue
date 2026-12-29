@@ -115,7 +115,7 @@
 import { computed, ref, watch } from 'vue';
 import i18n from '../../shared/i18n';
 import { ipcRenderer } from '../../shared/ipc';
-import type { AIPromptPreviewResult, HostingAIPromptFallback, PreScriptTestResult } from '../../types/hosting';
+import type { AIPromptPreviewResult, HostingAIPromptFallback, PreScriptTestResult, SlashCommandRef } from '../../types/hosting';
 import state from '../../ui/dashboardState';
 import ModelSearchSelect from '../settings/agent-config/ModelSearchSelect.vue';
 
@@ -127,6 +127,10 @@ const props = defineProps<{
   workspaceUri: string;
   workspacePath: string;
   enableGoal: boolean;
+  slashCommand?: string;
+  slashCommandType?: string;
+  slashCommandPlugin?: string;
+  slashCommands?: SlashCommandRef[];
   prompt: string;
   preScriptEnabled: boolean;
   preScriptInjectResult: boolean;
@@ -221,6 +225,10 @@ async function handlePreview() {
       workspaceUri: props.workspaceUri,
       workspacePath: props.workspacePath,
       enableGoal: props.enableGoal,
+      slashCommand: props.slashCommand || '',
+      slashCommandType: props.slashCommandType || '',
+      slashCommandPlugin: props.slashCommandPlugin || '',
+      ...(Array.isArray(props.slashCommands) ? { slashCommands: props.slashCommands } : {}),
       prompt: props.prompt,
       preScriptEnabled: props.preScriptEnabled,
       preScriptInjectResult: props.preScriptInjectResult,

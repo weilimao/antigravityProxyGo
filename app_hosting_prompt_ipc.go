@@ -58,12 +58,16 @@ func (a *App) handleHostingPromptIPC(channel string, args []interface{}) (string
 			TaskName              string `json:"taskName"`
 			WorkspaceURI          string `json:"workspaceUri"`
 			WorkspacePath         string `json:"workspacePath"`
-			EnableGoal            bool   `json:"enableGoal"`
-			Prompt                string `json:"prompt"`
-			PreScriptEnabled      bool   `json:"preScriptEnabled"`
-			PreScriptInjectResult bool   `json:"preScriptInjectResult"`
-			PreScriptReason       string `json:"preScriptReason"`
-			PreScriptOutput       string `json:"preScriptOutput"`
+			EnableGoal            bool                       `json:"enableGoal"`
+			SlashCommand          string                     `json:"slashCommand"`
+			SlashCommandType      string                     `json:"slashCommandType"`
+			SlashCommandPlugin    string                     `json:"slashCommandPlugin"`
+			SlashCommands         *[]hosting.SlashCommandRef `json:"slashCommands"`
+			Prompt                string                     `json:"prompt"`
+			PreScriptEnabled      bool                       `json:"preScriptEnabled"`
+			PreScriptInjectResult bool                       `json:"preScriptInjectResult"`
+			PreScriptReason       string                     `json:"preScriptReason"`
+			PreScriptOutput       string                     `json:"preScriptOutput"`
 		}
 		if len(args) > 0 {
 			bytesPayload, _ := json.Marshal(args[0])
@@ -79,11 +83,30 @@ func (a *App) handleHostingPromptIPC(channel string, args []interface{}) (string
 			localPath = strings.TrimSpace(payload.WorkspacePath)
 		}
 
+		var cmdRefs []hosting.SlashCommandRef
+		if payload.SlashCommands != nil {
+			cmdRefs = hosting.NormalizeSlashCommandRefs(*payload.SlashCommands)
+		} else {
+			single := hosting.SlashCommandRefFromTask(payload.SlashCommand, payload.SlashCommandType, payload.SlashCommandPlugin, payload.EnableGoal)
+			if single.Name != "" {
+				cmdRefs = []hosting.SlashCommandRef{single}
+			} else {
+				cmdRefs = []hosting.SlashCommandRef{}
+			}
+		}
+		var firstCmd hosting.SlashCommandRef
+		if len(cmdRefs) > 0 {
+			firstCmd = cmdRefs[0]
+		}
 		req := hosting.AIPromptRequest{
 			Model:                 strings.TrimSpace(payload.Model),
 			TaskName:              strings.TrimSpace(payload.TaskName),
 			WorkspacePath:         localPath,
-			EnableGoal:            payload.EnableGoal,
+			EnableGoal:            hosting.HasGoalSystemCommand(cmdRefs),
+			SlashCommand:          firstCmd.Name,
+			SlashCommandType:      firstCmd.Type,
+			SlashCommandPlugin:    firstCmd.PluginName,
+			SlashCommands:         cmdRefs,
 			BasePrompt:            strings.TrimSpace(payload.Prompt),
 			PreScriptEnabled:      payload.PreScriptEnabled,
 			PreScriptInjectResult: payload.PreScriptInjectResult,

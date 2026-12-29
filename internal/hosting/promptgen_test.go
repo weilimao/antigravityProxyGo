@@ -111,6 +111,71 @@ func TestBuildAIPromptMessagesAndTruncation(t *testing.T) {
 	}
 }
 
+func TestBuildAIPromptMessages_SlashCommandModes(t *testing.T) {
+	sysPlan, usrPlan := BuildAIPromptMessages(AIPromptRequest{
+		Model:              "gemini-2.5-flash",
+		TaskName:           "架构规划",
+		WorkspacePath:      `E:\GPT\demo`,
+		EnableGoal:         false,
+		SlashCommand:       "plan",
+		SlashCommandType:   SlashCommandTypeSystem,
+		BasePrompt:         "梳理支付重试方案",
+	})
+	if !strings.Contains(sysPlan, "/plan") || !strings.Contains(sysPlan, "不要重复手写 /plan") {
+		t.Fatalf("expected /plan guidance in system prompt, got: %s", sysPlan)
+	}
+	if !strings.Contains(usrPlan, "/plan 指令模式") {
+		t.Fatalf("expected /plan mode in user prompt, got: %s", usrPlan)
+	}
+
+	sysPlugin, usrPlugin := BuildAIPromptMessages(AIPromptRequest{
+		Model:              "gemini-2.5-flash",
+		TaskName:           "Cloudflare 检查",
+		WorkspacePath:      `E:\GPT\cf`,
+		EnableGoal:         false,
+		SlashCommand:       "agents-sdk",
+		SlashCommandType:   SlashCommandTypeSkill,
+		SlashCommandPlugin: "cloudflare",
+		BasePrompt:         "检查 Durable Object 路由",
+	})
+	if !strings.Contains(sysPlugin, "cloudflare") || !strings.Contains(sysPlugin, "/agents-sdk") {
+		t.Fatalf("expected plugin guidance in system prompt, got: %s", sysPlugin)
+	}
+	if !strings.Contains(usrPlugin, "插件: cloudflare") {
+		t.Fatalf("expected plugin info in user prompt, got: %s", usrPlugin)
+	}
+
+	sysMultiGoal, usrMultiGoal := BuildAIPromptMessages(AIPromptRequest{
+		Model:      "gemini-2.5-flash",
+		TaskName:   "组合巡检",
+		EnableGoal: false,
+		SlashCommands: []SlashCommandRef{
+			{Name: "plan", Type: SlashCommandTypeSystem},
+			{Name: "goal", Type: SlashCommandTypeSystem},
+			{Name: "agents-sdk", Type: SlashCommandTypeSkill, PluginName: "cloudflare"},
+		},
+		BasePrompt: "完成边缘路由审计",
+	})
+	if !strings.Contains(sysMultiGoal, "组合挂载多个 Antigravity 指令") || !strings.Contains(sysMultiGoal, "/goal 长程无人值守") || !strings.Contains(sysMultiGoal, "cloudflare") {
+		t.Fatalf("expected multi-command + goal guidance in system prompt, got: %s", sysMultiGoal)
+	}
+	if !strings.Contains(usrMultiGoal, "组合指令模式") {
+		t.Fatalf("expected multi-command summary in user prompt, got: %s", usrMultiGoal)
+	}
+
+	sysMultiNoGoal, _ := BuildAIPromptMessages(AIPromptRequest{
+		Model: "gemini-2.5-flash",
+		SlashCommands: []SlashCommandRef{
+			{Name: "plan", Type: SlashCommandTypeSystem},
+			{Name: "kdocs", Type: SlashCommandTypeSkill},
+		},
+		BasePrompt: "整理文档计划",
+	})
+	if !strings.Contains(sysMultiNoGoal, "/plan、/kdocs") || strings.Contains(sysMultiNoGoal, "长程无人值守") {
+		t.Fatalf("expected multi-command non-goal guidance, got: %s", sysMultiNoGoal)
+	}
+}
+
 func TestStripOuterCodeFence(t *testing.T) {
 	fenced := "```markdown\n请检查并修复所有报错。\n```"
 	if got := StripOuterCodeFence(fenced); got != "请检查并修复所有报错。" {

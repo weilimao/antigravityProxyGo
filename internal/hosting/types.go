@@ -116,12 +116,54 @@ type FocusResult struct {
 	WindowFocused  bool   `json:"windowFocused"`
 }
 
+// SlashCommandPlugin 描述斜杠指令所属的插件元信息。
+type SlashCommandPlugin struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName,omitempty"`
+	Logo        string `json:"logo,omitempty"`
+}
+
 // SlashCommandInfo 对应 .exa.codeium_common_pb.SlashCommandInfo。
 type SlashCommandInfo struct {
-	Name            string `json:"name"`
-	ModelFacingText string `json:"modelFacingText,omitempty"`
-	Type            string `json:"type"`
-	Icon            string `json:"icon,omitempty"`
-	DefinitionPath  string `json:"definitionPath,omitempty"`
-	DisplayName     string `json:"displayName,omitempty"`
+	Name            string              `json:"name"`
+	ModelFacingText string              `json:"modelFacingText,omitempty"`
+	Type            string              `json:"type"`
+	Icon            string              `json:"icon,omitempty"`
+	DefinitionPath  string              `json:"definitionPath,omitempty"`
+	DisplayName     string              `json:"displayName,omitempty"`
+	Logo            string              `json:"logo,omitempty"`
+	Plugin          *SlashCommandPlugin `json:"plugin,omitempty"`
+}
+
+// SlashCommandRef 表示任务持久化或派发时引用的单个斜杠指令标识。
+type SlashCommandRef struct {
+	Name       string `json:"name"`
+	Type       string `json:"type,omitempty"`
+	PluginName string `json:"pluginName,omitempty"`
+}
+
+// SlashCommandEntry 表示返回给前端下拉列表展示的轻量斜杠指令条目（省略大体积 modelFacingText）。
+type SlashCommandEntry struct {
+	Key            string `json:"key"`
+	Name           string `json:"name"`
+	DisplayName    string `json:"displayName,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Description    string `json:"description,omitempty"`
+	Category       string `json:"category"` // "system" | "workflow" | "user" | "plugin" | "builtin" | "other"
+	Type           string `json:"type"`
+	Icon           string `json:"icon,omitempty"`
+	PluginName     string `json:"pluginName,omitempty"`
+	PluginLabel    string `json:"pluginLabel,omitempty"`
+	DefinitionPath string `json:"definitionPath,omitempty"`
+	HasText        bool   `json:"hasText"`
+	IsFallback     bool   `json:"isFallback,omitempty"`
+}
+
+// SlashCommandCatalog 描述从 Antigravity Hub 实时聚合的斜杠指令目录。
+type SlashCommandCatalog struct {
+	Online       bool                `json:"online"`
+	Error        string              `json:"error,omitempty"`
+	WorkspaceURI string              `json:"workspaceUri,omitempty"`
+	Commands     []SlashCommandEntry `json:"commands"`
+	FetchedAt    string              `json:"fetchedAt"`
 }

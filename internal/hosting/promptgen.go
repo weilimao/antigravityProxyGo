@@ -35,7 +35,11 @@ type AIPromptRequest struct {
 	Model                 string `json:"model"`
 	TaskName              string `json:"taskName"`
 	WorkspacePath         string `json:"workspacePath"`
-	EnableGoal            bool   `json:"enableGoal"`
+	EnableGoal            bool              `json:"enableGoal"`
+	SlashCommand          string            `json:"slashCommand,omitempty"`
+	SlashCommandType      string            `json:"slashCommandType,omitempty"`
+	SlashCommandPlugin    string            `json:"slashCommandPlugin,omitempty"`
+	SlashCommands         []SlashCommandRef `json:"slashCommands,omitempty"`
 	BasePrompt            string `json:"basePrompt"`
 	PreScriptEnabled      bool   `json:"preScriptEnabled"`
 	PreScriptInjectResult bool   `json:"preScriptInjectResult"`
@@ -77,6 +81,29 @@ func IsValidAIPromptFallback(raw string) bool {
 	}
 }
 
+func resolvePromptCommandRefs(req AIPromptRequest) []SlashCommandRef {
+	if req.SlashCommands != nil {
+		return NormalizeSlashCommandRefs(req.SlashCommands)
+	}
+	single := SlashCommandRefFromTask(req.SlashCommand, req.SlashCommandType, req.SlashCommandPlugin, req.EnableGoal)
+	if single.Name == "" {
+		return nil
+	}
+	return []SlashCommandRef{single}
+}
+
+func formatPromptCommandLabels(refs []SlashCommandRef) string {
+	parts := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if ref.PluginName != "" {
+			parts = append(parts, fmt.Sprintf("/%s（插件: %s）", ref.Name, ref.PluginName))
+		} else {
+			parts = append(parts, "/"+ref.Name)
+		}
+	}
+	return strings.Join(parts, "、")
+}
+
 // BuildAIPromptMessages 根据任务上下文与前置脚本输出构造 system / user 提示词。
 func BuildAIPromptMessages(req AIPromptRequest) (string, string) {
 	var sys strings.Builder
@@ -85,10 +112,25 @@ func BuildAIPromptMessages(req AIPromptRequest) (string, string) {
 	sys.WriteString("1. 只输出最终可直接派发的指令正文，严禁输出寒暄、开场白、解释说明或前后多余的 Markdown 代码围栏。\n")
 	sys.WriteString("2. 严禁编造工作区中不存在的文件路径、类/函数名、接口地址或数据库表名；仅基于传入的事实信息组织指令。\n")
 	sys.WriteString("3. 结构清晰、边界明确，保留用户基础需求中的全部关键约束、范围与验收标准。\n")
-	if req.EnableGoal {
-		sys.WriteString("4. 当前已启用 /goal 长程无人值守托管模式：请编写适合一次性持续闭环执行的指令（目标范围 -> 定位分析 -> 完整实现 -> 局部验证测试与清理 -> 完工核验标准），避免让 Agent 在常规步骤反复停顿反问；不要在指令中要求提前输出 <!-- GOAL_COMPLETE -->。\n")
-	} else {
+	cmdRefs := resolvePromptCommandRefs(req)
+	if len(cmdRefs) == 0 {
 		sys.WriteString("4. 当前为普通单轮对话模式：请保持指令聚焦、可执行，并在结尾明确要求输出简洁的修改与验证总结。\n")
+	} else if len(cmdRefs) == 1 {
+		cmdRef := cmdRefs[0]
+		if IsGoalSystemCommand(cmdRef) {
+			sys.WriteString("4. 当前已启用 /goal 长程无人值守托管模式：请编写适合一次性持续闭环执行的指令（目标范围 -> 定位分析 -> 完整实现 -> 局部验证测试与清理 -> 完工核验标准），避免让 Agent 在常规步骤反复停顿反问；不要在指令中要求提前输出 <!-- GOAL_COMPLETE -->。\n")
+		} else if cmdRef.PluginName != "" {
+			fmt.Fprintf(&sys, "4. 当前已挂载 Antigravity 插件 [%s] 的自定义指令 /%s：请围绕该指令的能力与工作方式组织清晰、可执行的指令，不要重复手写 /%s 前缀，也不要在指令中要求提前输出 <!-- GOAL_COMPLETE -->。\n", cmdRef.PluginName, cmdRef.Name, cmdRef.Name)
+		} else {
+			fmt.Fprintf(&sys, "4. 当前已挂载 Antigravity 指令 /%s：请围绕该指令的工作方式组织清晰、可执行的指令，不要重复手写 /%s 前缀，也不要在指令中要求提前输出 <!-- GOAL_COMPLETE -->。\n", cmdRef.Name, cmdRef.Name)
+		}
+	} else {
+		labels := formatPromptCommandLabels(cmdRefs)
+		if HasGoalSystemCommand(cmdRefs) {
+			fmt.Fprintf(&sys, "4. 当前已组合挂载多个 Antigravity 指令（%s），且包含 /goal 长程无人值守托管模式：请协同利用各指令的能力编写适合一次性持续闭环执行的指令（目标范围 -> 定位分析 -> 完整实现 -> 局部验证测试与清理 -> 完工核验标准），不要重复手写上述 /xxx 前缀，也不要在指令中要求提前输出 <!-- GOAL_COMPLETE -->。\n", labels)
+		} else {
+			fmt.Fprintf(&sys, "4. 当前已组合挂载多个 Antigravity 指令（%s）：请围绕这些指令的协同工作方式组织清晰、可执行的指令，不要重复手写上述 /xxx 前缀，也不要在指令中要求提前输出 <!-- GOAL_COMPLETE -->。\n", labels)
+		}
 	}
 	if req.PreScriptEnabled && req.PreScriptInjectResult {
 		sys.WriteString("5. 已传入前置检查脚本本轮的实时返回数据：请先去噪提炼关键条目与优先级，再把具体待办融入指令中；若返回数据表明暂无待处理项，请明确指示 Agent 仅做核验与说明，严禁无中生有修改代码。\n")
@@ -106,10 +148,19 @@ func BuildAIPromptMessages(req AIPromptRequest) (string, string) {
 		usr.WriteString(ws)
 		usr.WriteString("\n")
 	}
-	if req.EnableGoal {
-		usr.WriteString("- 执行模式: /goal 长程托管模式\n")
-	} else {
+	if len(cmdRefs) == 0 {
 		usr.WriteString("- 执行模式: 普通模式\n")
+	} else if len(cmdRefs) == 1 {
+		cmdRef := cmdRefs[0]
+		if IsGoalSystemCommand(cmdRef) {
+			usr.WriteString("- 执行模式: /goal 长程托管模式\n")
+		} else if cmdRef.PluginName != "" {
+			fmt.Fprintf(&usr, "- 执行模式: /%s 指令模式（插件: %s）\n", cmdRef.Name, cmdRef.PluginName)
+		} else {
+			fmt.Fprintf(&usr, "- 执行模式: /%s 指令模式\n", cmdRef.Name)
+		}
+	} else {
+		fmt.Fprintf(&usr, "- 执行模式: %s\n", FormatSlashCommandSummary(cmdRefs))
 	}
 	if src := strings.TrimSpace(req.TriggerSource); src != "" {
 		usr.WriteString("- 触发来源: ")
@@ -343,11 +394,20 @@ func (s *Scheduler) resolveEffectivePrompt(
 		return handleErr("AI 指令编排服务未初始化")
 	}
 
+	cmdRefs := SlashCommandRefsFromTask(task.SlashCommands, task.SlashCommand, task.SlashCommandType, task.SlashCommandPlugin, task.EnableGoal)
+	var firstCmd SlashCommandRef
+	if len(cmdRefs) > 0 {
+		firstCmd = cmdRefs[0]
+	}
 	req := AIPromptRequest{
 		Model:                 strings.TrimSpace(task.AIPromptModel),
 		TaskName:              task.Name,
 		WorkspacePath:         task.WorkspacePath,
-		EnableGoal:            task.EnableGoal,
+		EnableGoal:            HasGoalSystemCommand(cmdRefs),
+		SlashCommand:          firstCmd.Name,
+		SlashCommandType:      firstCmd.Type,
+		SlashCommandPlugin:    firstCmd.PluginName,
+		SlashCommands:         cmdRefs,
 		BasePrompt:            task.Prompt,
 		PreScriptEnabled:      task.PreScriptEnabled,
 		PreScriptInjectResult: task.PreScriptInjectResult,

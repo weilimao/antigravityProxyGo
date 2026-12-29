@@ -687,3 +687,167 @@ func TestScheduler_PreScriptResultInjection(t *testing.T) {
 		t.Fatalf("expected raw prompt without script injection, got %+v", capturedPrompts)
 	}
 }
+
+func TestScheduler_DispatchSlashCommand(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := db.InitDB(tmpDir); err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer db.CloseDB()
+
+	var sentInfo map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case lsServicePrefix + "GetWorkspaceInfos":
+			_, _ = w.Write([]byte(`{}`))
+		case lsServicePrefix + "GetAllCascadeTrajectories":
+			_, _ = w.Write([]byte(`{"trajectorySummaries":{}}`))
+		case lsServicePrefix + "GetSlashCommands":
+			_, _ = w.Write([]byte(`{
+				"commands":[
+					{"info":{"name":"plan","type":"SLASH_COMMAND_TYPE_SYSTEM","icon":"ballot","modelFacingText":"PLAN_TEXT"}},
+					{"info":{"name":"agents-sdk","type":"SLASH_COMMAND_TYPE_SKILL","modelFacingText":"CF_TEXT","plugin":{"name":"cloudflare","displayName":"Cloudflare"}}}
+				]
+			}`))
+		case lsServicePrefix + "StartCascade":
+			_, _ = w.Write([]byte(`{"cascadeId":"c-cmd-200"}`))
+		case lsServicePrefix + "SendUserCascadeMessage":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			items := req["items"].([]any)
+			sentInfo = items[0].(map[string]any)["item"].(map[string]any)["slashCommand"].(map[string]any)["info"].(map[string]any)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	daemonDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_cmd.json"),
+		[]byte(fmt.Sprintf(`{"pid":888,"httpPort":%d,"csrfToken":"tok"}`, port)), 0644)
+
+	client := NewHubClientWithDirs(daemonDir, t.TempDir(), srv.Client())
+	sched := NewScheduler(client, nil, nil)
+
+	task := &db.HostingTask{
+		Name:               "CF Skill Dispatch",
+		WorkspaceURI:       "file:///e:/GPT/cmd-proj",
+		WorkspacePath:      `e:\GPT\cmd-proj`,
+		Prompt:             "Audit agent setup",
+		ModelID:            "MODEL_PLACEHOLDER_M532",
+		EnableGoal:         false,
+		SlashCommand:       "agents-sdk",
+		SlashCommandType:   SlashCommandTypeSkill,
+		SlashCommandPlugin: "cloudflare",
+		ScheduleType:       "interval",
+		IntervalSeconds:    3600,
+		Enabled:            true,
+	}
+	if err := db.SaveHostingTask(task); err != nil {
+		t.Fatalf("SaveHostingTask failed: %v", err)
+	}
+	defer func() {
+		_ = db.DeleteHostingTask(task.ID)
+		_ = db.ClearHostingRunLogs()
+	}()
+
+	if err := sched.RunTaskNow(task.ID); err != nil {
+		t.Fatalf("RunTaskNow failed: %v", err)
+	}
+	sched.wg.Wait()
+
+	if sentInfo["name"] != "agents-sdk" || sentInfo["modelFacingText"] != "CF_TEXT" {
+		t.Fatalf("expected agents-sdk slash command dispatched, got %+v", sentInfo)
+	}
+	logs, total, _ := db.ListHostingRunLogs(5, 0)
+	if total != 1 || !strings.Contains(logs[0].Message, "/agents-sdk 指令模式 (cloudflare)") {
+		t.Fatalf("expected log recording plugin slash command, got total=%d logs=%+v", total, logs)
+	}
+}
+
+func TestScheduler_DispatchMultipleSlashCommands(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := db.InitDB(tmpDir); err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer db.CloseDB()
+
+	var gotItems []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case lsServicePrefix + "GetWorkspaceInfos":
+			_, _ = w.Write([]byte(`{}`))
+		case lsServicePrefix + "GetAllCascadeTrajectories":
+			_, _ = w.Write([]byte(`{"trajectorySummaries":{}}`))
+		case lsServicePrefix + "GetSlashCommands":
+			_, _ = w.Write([]byte(`{
+				"commands":[
+					{"info":{"name":"goal","type":"SLASH_COMMAND_TYPE_SYSTEM","modelFacingText":"GOAL_T"}},
+					{"info":{"name":"plan","type":"SLASH_COMMAND_TYPE_SYSTEM","modelFacingText":"PLAN_T"}},
+					{"info":{"name":"agents-sdk","type":"SLASH_COMMAND_TYPE_SKILL","modelFacingText":"CF_T","plugin":{"name":"cloudflare","displayName":"Cloudflare"}}}
+				]
+			}`))
+		case lsServicePrefix + "StartCascade":
+			_, _ = w.Write([]byte(`{"cascadeId":"c-cmd-multi-300"}`))
+		case lsServicePrefix + "SendUserCascadeMessage":
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotItems = req["items"].([]any)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	daemonDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(daemonDir, "hub_cmd_multi.json"),
+		[]byte(fmt.Sprintf(`{"pid":889,"httpPort":%d,"csrfToken":"tok"}`, port)), 0644)
+
+	client := NewHubClientWithDirs(daemonDir, t.TempDir(), srv.Client())
+	sched := NewScheduler(client, nil, nil)
+
+	task := &db.HostingTask{
+		Name:            "Multi Cmd Task",
+		WorkspaceURI:    "file:///e:/GPT/cmd-multi",
+		WorkspacePath:   `e:\GPT\cmd-multi`,
+		Prompt:          "Plan and audit",
+		ModelID:         "MODEL_PLACEHOLDER_M532",
+		EnableGoal:      true,
+		SlashCommand:    "goal",
+		SlashCommandType: SlashCommandTypeSystem,
+		SlashCommands: []db.HostingSlashCommand{
+			{Name: "goal", Type: SlashCommandTypeSystem},
+			{Name: "plan", Type: SlashCommandTypeSystem},
+			{Name: "agents-sdk", Type: SlashCommandTypeSkill, PluginName: "cloudflare"},
+		},
+		ScheduleType:    "interval",
+		IntervalSeconds: 3600,
+		Enabled:         true,
+	}
+	if err := db.SaveHostingTask(task); err != nil {
+		t.Fatalf("SaveHostingTask failed: %v", err)
+	}
+	defer func() {
+		_ = db.DeleteHostingTask(task.ID)
+		_ = db.ClearHostingRunLogs()
+	}()
+
+	if err := sched.RunTaskNow(task.ID); err != nil {
+		t.Fatalf("RunTaskNow failed: %v", err)
+	}
+	sched.wg.Wait()
+
+	if len(gotItems) != 6 {
+		t.Fatalf("expected 6 items in multi-command dispatch, got %d (%+v)", len(gotItems), gotItems)
+	}
+	logs, total, _ := db.ListHostingRunLogs(5, 0)
+	if total != 1 || !strings.Contains(logs[0].Message, "/goal + /plan + /agents-sdk(cloudflare) 组合指令模式") {
+		t.Fatalf("expected combined command log summary, got total=%d logs=%+v", total, logs)
+	}
+}

@@ -170,35 +170,14 @@ func (c *HubClient) ListModels(ctx context.Context) ([]ModelOption, error) {
 
 // GetGoalSlashCommand 从 Antigravity LanguageServer 获取系统内置 /goal 指令定义，失败时回退内置标准定义。
 func (c *HubClient) GetGoalSlashCommand(ctx context.Context, inst *HubInstance, workspaceURI, modelID string) SlashCommandInfo {
-	fallback := SlashCommandInfo{
-		Name:            "goal",
-		ModelFacingText: fallbackGoalInstruction,
-		Type:            "SLASH_COMMAND_TYPE_SYSTEM",
-		Icon:            "timer",
+	info, err := c.ResolveSlashCommand(ctx, inst, workspaceURI, modelID, SlashCommandRef{
+		Name: "goal",
+		Type: SlashCommandTypeSystem,
+	})
+	if err != nil || info.Name == "" {
+		return fallbackGoalInfo()
 	}
-
-	reqBody := map[string]any{
-		"metadata":      map[string]any{"ideName": "antigravity"},
-		"workspaceUris": []string{workspaceURI},
-		"cascadeConfig": map[string]any{
-			"plannerConfig": map[string]any{
-				"requestedModel": buildModelOrAlias(modelID),
-			},
-		},
-	}
-	var resp struct {
-		Commands []struct {
-			Info SlashCommandInfo `json:"info"`
-		} `json:"commands"`
-	}
-	if err := c.doRPC(ctx, inst, "GetSlashCommands", reqBody, &resp); err == nil {
-		for _, cmd := range resp.Commands {
-			if cmd.Info.Name == "goal" && cmd.Info.Type == "SLASH_COMMAND_TYPE_SYSTEM" {
-				return cmd.Info
-			}
-		}
-	}
-	return fallback
+	return info
 }
 
 // DispatchGoalTask 向 Antigravity 桌面端指定工作区创建新会话并派发任务（支持原生 /goal 长程托管）。
@@ -208,6 +187,27 @@ func (c *HubClient) DispatchGoalTask(ctx context.Context, workspaceURI, prompt, 
 
 // DispatchGoalTaskWithExecutor 支持在 SendUserCascadeMessage 中携带可选 planExecuteConfig.executionModel，用于自定义 Orchestrator 规划器与执行器组合。
 func (c *HubClient) DispatchGoalTaskWithExecutor(ctx context.Context, workspaceURI, prompt, modelID, executionModelID string, enableGoal bool) (string, error) {
+	var ref SlashCommandRef
+	if enableGoal {
+		ref = SlashCommandRef{
+			Name: "goal",
+			Type: SlashCommandTypeSystem,
+		}
+	}
+	return c.DispatchTaskWithCommand(ctx, workspaceURI, prompt, modelID, executionModelID, ref)
+}
+
+// DispatchTaskWithCommand 向 Antigravity 桌面端指定工作区创建新会话并挂载单个斜杠指令（系统/工作流/自定义技能/插件指令）。
+func (c *HubClient) DispatchTaskWithCommand(ctx context.Context, workspaceURI, prompt, modelID, executionModelID string, slashCmd SlashCommandRef) (string, error) {
+	var refs []SlashCommandRef
+	if strings.TrimSpace(strings.TrimPrefix(slashCmd.Name, "/")) != "" {
+		refs = []SlashCommandRef{slashCmd}
+	}
+	return c.DispatchTaskWithCommands(ctx, workspaceURI, prompt, modelID, executionModelID, refs)
+}
+
+// DispatchTaskWithCommands 向 Antigravity 桌面端指定工作区创建新会话并按顺序挂载零个或多个斜杠指令。
+func (c *HubClient) DispatchTaskWithCommands(ctx context.Context, workspaceURI, prompt, modelID, executionModelID string, slashCmds []SlashCommandRef) (string, error) {
 	inst, err := c.DiscoverHub(ctx)
 	if err != nil {
 		return "", err
@@ -223,12 +223,16 @@ func (c *HubClient) DispatchGoalTaskWithExecutor(ctx context.Context, workspaceU
 		targetURI = projectFolderURI
 	}
 
-	resolvedModel := strings.TrimSpace(modelID)
-	if resolvedModel == "" {
-		if defaultID, _, mErr := c.fetchUserStatusModels(ctx, inst); mErr == nil && defaultID != "" {
-			resolvedModel = defaultID
-		} else {
-			resolvedModel = defaultGoalModelID
+	resolvedModel := c.resolveModelForSlashQuery(ctx, inst, modelID)
+
+	// 先批量解析全部斜杠指令再创建 Cascade，避免任一指令失效时遗留空白会话
+	normalizedCmds := NormalizeSlashCommandRefs(slashCmds)
+	var resolvedCmds []SlashCommandInfo
+	if len(normalizedCmds) > 0 {
+		var cmdErr error
+		resolvedCmds, cmdErr = c.ResolveSlashCommands(ctx, inst, targetURI, resolvedModel, normalizedCmds)
+		if cmdErr != nil {
+			return "", cmdErr
 		}
 	}
 
@@ -258,21 +262,26 @@ func (c *HubClient) DispatchGoalTaskWithExecutor(ctx context.Context, workspaceU
 		return "", fmt.Errorf("StartCascade 未返回 cascadeId")
 	}
 
-	// 2. 构造消息项（若开启 /goal，则注入 SlashCommandScopeItem）
-	items := make([]map[string]any, 0, 2)
+	// 2. 构造消息项（若挂载斜杠指令，则按顺序注入 SlashCommandScopeItem，多项间以空格分隔）
+	items := make([]map[string]any, 0, len(resolvedCmds)*2+1)
 	trimmedPrompt := strings.TrimSpace(prompt)
 	if trimmedPrompt == "" {
 		trimmedPrompt = "请全面检查当前工作区工程中的未完成问题单、报错或待修复项，制定完整方案并逐一修复与验证。"
 	}
-	if enableGoal {
-		goalInfo := c.GetGoalSlashCommand(ctx, inst, targetURI, resolvedModel)
-		items = append(items, map[string]any{
-			"item": map[string]any{
-				"slashCommand": map[string]any{
-					"info": goalInfo,
+	if len(resolvedCmds) > 0 {
+		for i, cmd := range resolvedCmds {
+			if i > 0 {
+				items = append(items, map[string]any{"text": " "})
+			}
+			cmdCopy := cmd
+			items = append(items, map[string]any{
+				"item": map[string]any{
+					"slashCommand": map[string]any{
+						"info": &cmdCopy,
+					},
 				},
-			},
-		})
+			})
+		}
 		items = append(items, map[string]any{
 			"text": " " + trimmedPrompt,
 		})

@@ -2,9 +2,18 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
+
+// HostingSlashCommand 表示持久化在 hosting_tasks.slash_commands_json 中的单个斜杠指令引用。
+type HostingSlashCommand struct {
+	Name       string `json:"name"`
+	Type       string `json:"type,omitempty"`
+	PluginName string `json:"pluginName,omitempty"`
+}
 
 // HostingTask 表示一条「悠闲托管」定时派发任务配置。
 type HostingTask struct {
@@ -16,6 +25,10 @@ type HostingTask struct {
 	ModelID               string     `json:"modelId"`
 	ExecutionModelID      string     `json:"executionModelId"`
 	EnableGoal            bool       `json:"enableGoal"`
+	SlashCommand          string                `json:"slashCommand"`
+	SlashCommandType      string                `json:"slashCommandType"`
+	SlashCommandPlugin    string                `json:"slashCommandPlugin"`
+	SlashCommands         []HostingSlashCommand `json:"slashCommands,omitempty"`
 	ScheduleType    string     `json:"scheduleType"` // "interval" or "daily"
 	IntervalSeconds int        `json:"intervalSeconds"`
 	DailyTime       string     `json:"dailyTime"` // "HH:MM"
@@ -101,16 +114,20 @@ func SaveHostingTask(task *HostingTask) error {
 		enabledInt = 1
 	}
 
+	slashCommandsJSON := marshalHostingSlashCommands(task.SlashCommands)
+
 	if task.ID == 0 {
 		query := `INSERT INTO hosting_tasks (
 			name, workspace_uri, workspace_path, prompt, model_id, execution_model_id, enable_goal,
+			slash_command, slash_command_type, slash_command_plugin, slash_commands_json,
 			schedule_type, interval_seconds, daily_time, next_run_time, last_run_time,
 			last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result,
 			concurrency_policy, ai_prompt_enabled, ai_prompt_model, ai_prompt_fallback, enabled
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		res, err := GlobalDB.Exec(
 			query,
 			task.Name, task.WorkspaceURI, task.WorkspacePath, task.Prompt, task.ModelID, task.ExecutionModelID, enableGoalInt,
+			task.SlashCommand, task.SlashCommandType, task.SlashCommandPlugin, slashCommandsJSON,
 			task.ScheduleType, task.IntervalSeconds, task.DailyTime, nextStr, lastStr,
 			task.LastCascadeID, task.LastStatus, preScriptEnabledInt, task.PreScript, preScriptInjectResultInt,
 			task.ConcurrencyPolicy, aiPromptEnabledInt, task.AIPromptModel, task.AIPromptFallback, enabledInt,
@@ -126,6 +143,7 @@ func SaveHostingTask(task *HostingTask) error {
 
 	query := `UPDATE hosting_tasks SET
 		name = ?, workspace_uri = ?, workspace_path = ?, prompt = ?, model_id = ?, execution_model_id = ?, enable_goal = ?,
+		slash_command = ?, slash_command_type = ?, slash_command_plugin = ?, slash_commands_json = ?,
 		schedule_type = ?, interval_seconds = ?, daily_time = ?, next_run_time = ?,
 		pre_script_enabled = ?, pre_script = ?, pre_script_inject_result = ?,
 		concurrency_policy = ?, ai_prompt_enabled = ?, ai_prompt_model = ?, ai_prompt_fallback = ?, enabled = ?
@@ -133,11 +151,38 @@ func SaveHostingTask(task *HostingTask) error {
 	_, err := GlobalDB.Exec(
 		query,
 		task.Name, task.WorkspaceURI, task.WorkspacePath, task.Prompt, task.ModelID, task.ExecutionModelID, enableGoalInt,
+		task.SlashCommand, task.SlashCommandType, task.SlashCommandPlugin, slashCommandsJSON,
 		task.ScheduleType, task.IntervalSeconds, task.DailyTime, nextStr,
 		preScriptEnabledInt, task.PreScript, preScriptInjectResultInt,
 		task.ConcurrencyPolicy, aiPromptEnabledInt, task.AIPromptModel, task.AIPromptFallback, enabledInt, task.ID,
 	)
 	return err
+}
+
+func marshalHostingSlashCommands(cmds []HostingSlashCommand) string {
+	if cmds == nil {
+		return ""
+	}
+	b, err := json.Marshal(cmds)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func unmarshalHostingSlashCommands(raw string) []HostingSlashCommand {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var out []HostingSlashCommand
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil
+	}
+	if out == nil {
+		return []HostingSlashCommand{}
+	}
+	return out
 }
 
 func scanHostingTask(scanner interface {
@@ -146,17 +191,22 @@ func scanHostingTask(scanner interface {
 	var task HostingTask
 	var enableGoalInt, preScriptEnabledInt, preScriptInjectResultInt, aiPromptEnabledInt, enabledInt int
 	var nextStr, lastStr sql.NullString
+	var slashCommandsJSON string
 	var createdAtStr string
 
 	err := scanner.Scan(
 		&task.ID, &task.Name, &task.WorkspaceURI, &task.WorkspacePath, &task.Prompt,
-		&task.ModelID, &task.ExecutionModelID, &enableGoalInt, &task.ScheduleType, &task.IntervalSeconds, &task.DailyTime,
+		&task.ModelID, &task.ExecutionModelID, &enableGoalInt,
+		&task.SlashCommand, &task.SlashCommandType, &task.SlashCommandPlugin, &slashCommandsJSON,
+		&task.ScheduleType, &task.IntervalSeconds, &task.DailyTime,
 		&nextStr, &lastStr, &task.LastCascadeID, &task.LastStatus, &preScriptEnabledInt, &task.PreScript, &preScriptInjectResultInt,
 		&task.ConcurrencyPolicy, &aiPromptEnabledInt, &task.AIPromptModel, &task.AIPromptFallback, &enabledInt, &createdAtStr,
 	)
 	if err != nil {
 		return nil, err
 	}
+
+	task.SlashCommands = unmarshalHostingSlashCommands(slashCommandsJSON)
 
 	task.EnableGoal = enableGoalInt == 1
 	task.PreScriptEnabled = preScriptEnabledInt == 1
@@ -189,6 +239,7 @@ func scanHostingTask(scanner interface {
 }
 
 const hostingTaskSelectCols = `id, name, workspace_uri, workspace_path, prompt, model_id, execution_model_id, enable_goal,
+	slash_command, slash_command_type, slash_command_plugin, slash_commands_json,
 	schedule_type, interval_seconds, daily_time, next_run_time, last_run_time,
 	last_cascade_id, last_status, pre_script_enabled, pre_script, pre_script_inject_result,
 	concurrency_policy, ai_prompt_enabled, ai_prompt_model, ai_prompt_fallback, enabled, created_at`

@@ -189,13 +189,21 @@
               <td class="p-3.5 align-top">
                 <div class="flex flex-wrap items-center gap-1">
                   <span
-                    :class="task.enableGoal
-                      ? 'bg-primary/10 text-primary dark:text-primary-fixed-dim border-primary/20'
-                      : 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/20'"
-                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                    v-for="(badge, bIdx) in commandBadgeList(task).visible"
+                    :key="`${task.id}-cmd-${bIdx}`"
+                    :class="badge.badgeClass"
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border max-w-[180px]"
+                    :title="badge.title"
                   >
-                    <span class="material-symbols-outlined text-[13px]">{{ task.enableGoal ? 'timer' : 'chat' }}</span>
-                    <span>{{ task.enableGoal ? t('hostingGoalTag') : t('hostingNormalTag') }}</span>
+                    <span class="material-symbols-outlined text-[13px] shrink-0">{{ badge.icon }}</span>
+                    <span class="truncate">{{ badge.label }}</span>
+                  </span>
+                  <span
+                    v-if="commandBadgeList(task).hiddenCount > 0"
+                    :title="commandBadgeList(task).overflowTitle"
+                    class="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10.5px] font-mono font-bold bg-slate-500/10 text-slate-600 dark:text-slate-300 border border-slate-500/20"
+                  >
+                    +{{ commandBadgeList(task).hiddenCount }}
                   </span>
                   <span
                     v-if="task.preScriptEnabled"
@@ -326,10 +334,15 @@
       :workspaces="workspaces"
       :models="models"
       :modelCatalog="modelCatalog"
+      :commands="modalCommands"
+      :commandsOnline="commandsOnline"
+      :commandsError="commandsError"
+      :loadingCommands="loadingCommands"
       :loadingWorkspaces="loadingWorkspaces"
       :saving="savingTask"
       @close="modalVisible = false"
       @refresh-workspaces="fetchWorkspacesAndModels"
+      @refresh-commands="onRefreshCommands"
       @save="handleSaveTask"
     />
 
@@ -349,8 +362,9 @@ import HostingMCPModal from '../components/modals/HostingMCPModal.vue';
 import HostingTaskModal from '../components/modals/HostingTaskModal.vue';
 import i18n from '../shared/i18n';
 import { ipcRenderer } from '../shared/ipc';
-import type { HostingMCPStatusInfo, HostingRunLog, HostingTask, HubStatus, ModelCatalog, ModelOption, WorkspaceProject } from '../types/hosting';
+import type { HostingMCPStatusInfo, HostingRunLog, HostingTask, HubStatus, ModelCatalog, ModelOption, SlashCommandEntry, WorkspaceProject } from '../types/hosting';
 import state from '../ui/dashboardState';
+import { buildCommandBadgeList, buildFallbackGoalEntry, mergeSlashCommandEntries } from '../ui/hostingCommands';
 import {
   formatHostingSchedule as formatSchedule,
   formatHostingTime as formatTime,
@@ -368,6 +382,12 @@ const hubStatus = ref<HubStatus>({ online: false, port: 0, pid: 0, version: '', 
 const workspaces = ref<WorkspaceProject[]>([]);
 const models = ref<ModelOption[]>([]);
 const modelCatalog = ref<ModelCatalog | null>(null);
+const globalCommands = ref<SlashCommandEntry[]>([buildFallbackGoalEntry()]);
+const modalCommands = ref<SlashCommandEntry[]>([buildFallbackGoalEntry()]);
+const commandsOnline = ref(false);
+const commandsError = ref('');
+const loadingCommands = ref(false);
+let commandsReqSeq = 0;
 const hostingMenuModel = computed(() => buildHostingMenuModel(models.value, modelCatalog.value));
 const tasks = ref<HostingTask[]>([]);
 const logs = ref<HostingRunLog[]>([]);
@@ -412,12 +432,48 @@ function openMcpModal() {
   void fetchMCPStatus();
 }
 
+async function fetchCommands(workspaceUri = '', modelId = '') {
+  const seq = ++commandsReqSeq;
+  loadingCommands.value = true;
+  try {
+    const res = await ipcRenderer.invoke('hosting:commands:list', {
+      workspaceUri,
+      modelId,
+    });
+    if (seq !== commandsReqSeq) return;
+    if (res?.success && Array.isArray(res.commands)) {
+      const list = res.commands as SlashCommandEntry[];
+      modalCommands.value = list;
+      commandsOnline.value = Boolean(res.online);
+      commandsError.value = res?.catalog?.error || '';
+      if (!workspaceUri) {
+        globalCommands.value = list;
+      } else {
+        globalCommands.value = mergeSlashCommandEntries(globalCommands.value, list);
+      }
+    }
+  } catch (err: any) {
+    if (seq !== commandsReqSeq) return;
+    commandsOnline.value = false;
+    commandsError.value = err?.message || '获取指令列表失败';
+  } finally {
+    if (seq === commandsReqSeq) {
+      loadingCommands.value = false;
+    }
+  }
+}
+
+function onRefreshCommands(payload: { workspaceUri: string; modelId: string }) {
+  void fetchCommands(payload.workspaceUri, payload.modelId);
+}
+
 async function fetchWorkspacesAndModels() {
   loadingWorkspaces.value = true;
   try {
     const [wsRes, modelRes] = await Promise.all([
       ipcRenderer.invoke('hosting:workspaces:list'),
       ipcRenderer.invoke('hosting:models:list'),
+      fetchCommands(''),
     ]);
     if (wsRes?.success && Array.isArray(wsRes.workspaces)) {
       workspaces.value = wsRes.workspaces;
@@ -465,12 +521,15 @@ function openCreateModal() {
   modalVisible.value = true;
   if (workspaces.value.length === 0) {
     void fetchWorkspacesAndModels();
+  } else {
+    void fetchCommands(workspaces.value[0]?.uri || '', '');
   }
 }
 
 function openEditModal(task: HostingTask) {
   editingTask.value = { ...task };
   modalVisible.value = true;
+  void fetchCommands(task.workspaceUri || '', task.modelId || '');
 }
 
 async function handleSaveTask(payload: Partial<HostingTask>) {
@@ -591,6 +650,10 @@ function isWorkspaceOpen(p: string): boolean {
 
 function modelDisplayInfo(task: HostingTask) {
   return resolveHostingModelDisplay(task.modelId, task.executionModelId, hostingMenuModel.value, t('hostingModelDefault'));
+}
+
+function commandBadgeList(task: HostingTask) {
+  return buildCommandBadgeList(task, globalCommands.value, state.currentLanguage === 'en', 2);
 }
 
 onMounted(() => {

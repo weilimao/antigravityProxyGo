@@ -86,23 +86,16 @@
               </div>
             </div>
 
-            <!-- 原生 /goal 长程托管开关 -->
-            <div class="p-3.5 rounded-xl bg-primary/5 dark:bg-primary/10 border border-primary/20 flex items-start gap-3">
-              <input
-                id="hostingEnableGoal"
-                v-model="form.enableGoal"
-                type="checkbox"
-                class="mt-0.5 w-4 h-4 accent-primary rounded cursor-pointer flex-shrink-0"
-              />
-              <label for="hostingEnableGoal" class="cursor-pointer select-none">
-                <div class="text-[12px] font-bold text-primary dark:text-primary-fixed-dim">
-                  {{ t('hostingLabelGoal') }}
-                </div>
-                <div class="text-[11px] text-outline dark:text-slate-300 leading-relaxed mt-0.5">
-                  {{ t('hostingGoalHint') }}
-                </div>
-              </label>
-            </div>
+            <!-- Antigravity 斜杠指令多选（系统/工作流/自定义/插件指令） -->
+            <HostingCommandSelector
+              :selected="form.slashCommands"
+              :commands="commands"
+              :online="commandsOnline"
+              :error="commandsError"
+              :loading="loadingCommands"
+              @update:selected="onUpdateCommands"
+              @refresh="emitRefreshCommands"
+            />
 
             <!-- 并发策略 -->
             <div>
@@ -252,7 +245,11 @@
               :taskName="form.name"
               :workspaceUri="selectedWorkspaceUri === '__manual__' ? '' : form.workspaceUri"
               :workspacePath="form.workspacePath"
-              :enableGoal="form.enableGoal"
+              :enableGoal="syncedSlashFields.enableGoal"
+              :slashCommand="syncedSlashFields.slashCommand"
+              :slashCommandType="syncedSlashFields.slashCommandType"
+              :slashCommandPlugin="syncedSlashFields.slashCommandPlugin"
+              :slashCommands="syncedSlashFields.slashCommands"
               :prompt="form.prompt"
               :preScriptEnabled="form.preScriptEnabled"
               :preScriptInjectResult="form.preScriptInjectResult"
@@ -317,10 +314,22 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import type { HostingAIPromptFallback, HostingConcurrencyPolicy, HostingTask, ModelCatalog, ModelOption, PreScriptTestResult, WorkspaceProject } from '../../types/hosting';
+import type {
+  HostingAIPromptFallback,
+  HostingConcurrencyPolicy,
+  HostingTask,
+  ModelCatalog,
+  ModelOption,
+  PreScriptTestResult,
+  SlashCommandEntry,
+  SlashCommandRef,
+  WorkspaceProject,
+} from '../../types/hosting';
 import i18n from '../../shared/i18n';
 import state from '../../ui/dashboardState';
+import { buildSaveSlashFields, resolveTaskSlashCommands } from '../../ui/hostingCommands';
 import HostingAIPromptConfig from '../hosting/HostingAIPromptConfig.vue';
+import HostingCommandSelector from '../hosting/HostingCommandSelector.vue';
 import HostingModelSelector from '../hosting/HostingModelSelector.vue';
 import HostingPreScriptEditor from '../hosting/HostingPreScriptEditor.vue';
 
@@ -330,6 +339,10 @@ const props = defineProps<{
   workspaces: WorkspaceProject[];
   models: ModelOption[];
   modelCatalog?: ModelCatalog | null;
+  commands: SlashCommandEntry[];
+  commandsOnline: boolean;
+  commandsError?: string;
+  loadingCommands?: boolean;
   loadingWorkspaces: boolean;
   saving: boolean;
 }>();
@@ -337,6 +350,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'refresh-workspaces'): void;
+  (e: 'refresh-commands', payload: { workspaceUri: string; modelId: string }): void;
   (e: 'save', payload: Partial<HostingTask>): void;
 }>();
 
@@ -361,7 +375,7 @@ const form = ref({
   prompt: '',
   modelId: '',
   executionModelId: '',
-  enableGoal: true,
+  slashCommands: [{ name: 'goal', type: 'SLASH_COMMAND_TYPE_SYSTEM', pluginName: '' }] as SlashCommandRef[],
   scheduleType: 'interval' as 'interval' | 'daily',
   dailyTime: '02:00',
   preScriptEnabled: false,
@@ -379,6 +393,8 @@ const selectedWorkspaceUri = ref('');
 const errorMsg = ref('');
 const preScriptTestResult = ref<PreScriptTestResult | null>(null);
 
+const syncedSlashFields = computed(() => buildSaveSlashFields(form.value.slashCommands));
+
 const concurrencyPolicyHint = computed(() => {
   if (form.value.concurrencyPolicy === 'allow') return t('hostingConcurrencyHintAllow');
   if (form.value.concurrencyPolicy === 'workspace') return t('hostingConcurrencyHintWorkspace');
@@ -392,6 +408,7 @@ watch(
     errorMsg.value = '';
     preScriptTestResult.value = null;
     if (task) {
+      const resolvedCmds = resolveTaskSlashCommands(task);
       form.value = {
         id: task.id,
         name: task.name,
@@ -400,7 +417,7 @@ watch(
         prompt: task.prompt,
         modelId: task.modelId || '',
         executionModelId: task.modelId ? (task.executionModelId || '') : '',
-        enableGoal: task.enableGoal,
+        slashCommands: resolvedCmds,
         scheduleType: task.scheduleType || 'interval',
         dailyTime: task.dailyTime || '02:00',
         preScriptEnabled: Boolean(task.preScriptEnabled),
@@ -417,6 +434,7 @@ watch(
       selectedWorkspaceUri.value = matched ? matched.uri : '__manual__';
     } else {
       const firstWs = props.workspaces[0];
+      const defaultCmds = resolveTaskSlashCommands(null);
       form.value = {
         id: 0,
         name: '',
@@ -425,7 +443,7 @@ watch(
         prompt: '请检查当前工作区工程中的所有待处理问题单、报错和未修复缺陷，制定完整修复计划并一次性全部修改并验证通过。',
         modelId: '',
         executionModelId: '',
-        enableGoal: true,
+        slashCommands: defaultCmds,
         scheduleType: 'interval',
         dailyTime: '02:00',
         preScriptEnabled: false,
@@ -444,6 +462,17 @@ watch(
   { immediate: true }
 );
 
+function onUpdateCommands(list: SlashCommandRef[]) {
+  form.value.slashCommands = list;
+}
+
+function emitRefreshCommands() {
+  emit('refresh-commands', {
+    workspaceUri: selectedWorkspaceUri.value === '__manual__' ? '' : form.value.workspaceUri.trim(),
+    modelId: form.value.modelId,
+  });
+}
+
 function onSelectModel(payload: { modelId: string; executionModelId: string }) {
   form.value.modelId = payload.modelId;
   form.value.executionModelId = payload.modelId ? payload.executionModelId : '';
@@ -452,12 +481,14 @@ function onSelectModel(payload: { modelId: string; executionModelId: string }) {
 function onSelectWorkspaceChange() {
   if (selectedWorkspaceUri.value === '__manual__') {
     form.value.workspaceUri = '';
+    emitRefreshCommands();
     return;
   }
   const found = props.workspaces.find((w) => w.uri === selectedWorkspaceUri.value);
   if (found) {
     form.value.workspaceUri = found.uri;
     form.value.workspacePath = found.path;
+    emitRefreshCommands();
   }
 }
 
@@ -500,7 +531,7 @@ function handleSubmit() {
     prompt: form.value.prompt.trim(),
     modelId: form.value.modelId,
     executionModelId: form.value.modelId ? form.value.executionModelId : '',
-    enableGoal: form.value.enableGoal,
+    ...syncedSlashFields.value,
     scheduleType: form.value.scheduleType,
     intervalSeconds: Math.max(60, Math.round((intervalMinutes.value || 60) * 60)),
     dailyTime: form.value.dailyTime || '02:00',

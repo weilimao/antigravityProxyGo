@@ -77,6 +77,29 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 		})
 		return data, true, nil
 
+	case "hosting:commands:list":
+		if a.hostingClient == nil {
+			a.hostingClient = hosting.NewHubClient()
+		}
+		var payload struct {
+			WorkspaceURI string `json:"workspaceUri"`
+			ModelID      string `json:"modelId"`
+		}
+		if len(args) > 0 {
+			bytesPayload, _ := json.Marshal(args[0])
+			_ = json.Unmarshal(bytesPayload, &payload)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		catalog := a.hostingClient.ListSlashCommands(ctx, payload.WorkspaceURI, payload.ModelID)
+		data, _ := marshalResponse(map[string]interface{}{
+			"success":  true,
+			"online":   catalog.Online,
+			"commands": catalog.Commands,
+			"catalog":  catalog,
+		})
+		return data, true, nil
+
 	case "hosting:tasks:list":
 		if a.hostingScheduler != nil {
 			a.hostingScheduler.SyncRunningTasksNow()
@@ -101,8 +124,12 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			Prompt                string `json:"prompt"`
 			ModelID               string `json:"modelId"`
 			ExecutionModelID      string `json:"executionModelId"`
-			EnableGoal            bool   `json:"enableGoal"`
-			ScheduleType          string `json:"scheduleType"`
+			EnableGoal            bool                      `json:"enableGoal"`
+			SlashCommand          *string                   `json:"slashCommand"`
+			SlashCommandType      string                    `json:"slashCommandType"`
+			SlashCommandPlugin    string                    `json:"slashCommandPlugin"`
+			SlashCommands         *[]db.HostingSlashCommand `json:"slashCommands"`
+			ScheduleType          string  `json:"scheduleType"`
 			IntervalSeconds       int    `json:"intervalSeconds"`
 			DailyTime             string `json:"dailyTime"`
 			PreScriptEnabled      bool   `json:"preScriptEnabled"`
@@ -179,6 +206,34 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			payload.ExecutionModelID = ""
 		}
 
+		var rawRefs []hosting.SlashCommandRef
+		switch {
+		case payload.SlashCommands != nil:
+			rawRefs = make([]hosting.SlashCommandRef, 0, len(*payload.SlashCommands))
+			for _, c := range *payload.SlashCommands {
+				rawRefs = append(rawRefs, hosting.SlashCommandRef{
+					Name:       c.Name,
+					Type:       c.Type,
+					PluginName: c.PluginName,
+				})
+			}
+		case payload.SlashCommand != nil:
+			single := hosting.SlashCommandRefFromTask(
+				*payload.SlashCommand,
+				payload.SlashCommandType,
+				payload.SlashCommandPlugin,
+				false,
+			)
+			if single.Name != "" {
+				rawRefs = []hosting.SlashCommandRef{single}
+			}
+		default:
+			if payload.EnableGoal {
+				rawRefs = []hosting.SlashCommandRef{{Name: "goal", Type: hosting.SlashCommandTypeSystem}}
+			}
+		}
+		dbSlashCmds, slashCmd, slashCmdType, slashCmdPlugin, enableGoal := hosting.NormalizeSlashCommandListFields(rawRefs)
+
 		task := db.HostingTask{
 			ID:                    payload.ID,
 			Name:                  payload.Name,
@@ -187,7 +242,11 @@ func (a *App) handleHostingIPC(channel string, args []interface{}) (string, bool
 			Prompt:                strings.TrimSpace(payload.Prompt),
 			ModelID:               payload.ModelID,
 			ExecutionModelID:      payload.ExecutionModelID,
-			EnableGoal:            payload.EnableGoal,
+			EnableGoal:            enableGoal,
+			SlashCommand:          slashCmd,
+			SlashCommandType:      slashCmdType,
+			SlashCommandPlugin:    slashCmdPlugin,
+			SlashCommands:         dbSlashCmds,
 			ScheduleType:          payload.ScheduleType,
 			IntervalSeconds:       payload.IntervalSeconds,
 			DailyTime:             strings.TrimSpace(payload.DailyTime),

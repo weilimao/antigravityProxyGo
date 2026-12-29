@@ -299,3 +299,99 @@ func TestHostingTaskExecutionModel_CRUDAndLegacyMigration(t *testing.T) {
 		t.Fatalf("expected cleared execution_model_id, got %+v err=%v", after, err)
 	}
 }
+
+func TestHostingTaskSlashCommand_CRUDAndLegacyMigration(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "antigravity.db")
+	legacyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy sqlite failed: %v", err)
+	}
+	_, err = legacyDB.Exec(`CREATE TABLE hosting_tasks (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		workspace_uri TEXT NOT NULL,
+		workspace_path TEXT NOT NULL,
+		prompt TEXT NOT NULL,
+		model_id TEXT NOT NULL DEFAULT '',
+		enable_goal INTEGER NOT NULL DEFAULT 1,
+		schedule_type TEXT NOT NULL DEFAULT 'interval',
+		interval_seconds INTEGER NOT NULL DEFAULT 3600,
+		daily_time TEXT NOT NULL DEFAULT '02:00',
+		next_run_time TEXT,
+		last_run_time TEXT,
+		last_cascade_id TEXT NOT NULL DEFAULT '',
+		last_status TEXT NOT NULL DEFAULT '',
+		enabled INTEGER NOT NULL DEFAULT 1,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+	INSERT INTO hosting_tasks (name, workspace_uri, workspace_path, prompt, enable_goal, enabled)
+	VALUES ('Legacy Goal', 'file:///e:/GPT/legacy1', 'e:\\GPT\\legacy1', 'Do goal', 1, 1);`)
+	if err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("seed legacy schema failed: %v", err)
+	}
+	_ = legacyDB.Close()
+
+	if err := InitDB(tmpDir); err != nil {
+		t.Fatalf("InitDB migration failed: %v", err)
+	}
+	defer CloseDB()
+
+	migrated, err := ListHostingTasks()
+	if err != nil || len(migrated) != 1 {
+		t.Fatalf("expected 1 migrated task, got len=%d err=%v", len(migrated), err)
+	}
+	defer func() {
+		_ = DeleteHostingTask(migrated[0].ID)
+	}()
+	if !migrated[0].EnableGoal || migrated[0].SlashCommand != "" || migrated[0].SlashCommandType != "" || migrated[0].SlashCommandPlugin != "" || migrated[0].SlashCommands != nil {
+		t.Fatalf("unexpected migrated slash command defaults: %+v", migrated[0])
+	}
+
+	task := &HostingTask{
+		Name:               "Plugin Skill Task",
+		WorkspaceURI:       "file:///e:/GPT/plug-proj",
+		WorkspacePath:      `e:\GPT\plug-proj`,
+		Prompt:             "Use cloudflare skill",
+		EnableGoal:         true,
+		SlashCommand:       "plan",
+		SlashCommandType:   "SLASH_COMMAND_TYPE_SYSTEM",
+		SlashCommandPlugin: "",
+		SlashCommands: []HostingSlashCommand{
+			{Name: "plan", Type: "SLASH_COMMAND_TYPE_SYSTEM"},
+			{Name: "goal", Type: "SLASH_COMMAND_TYPE_SYSTEM"},
+			{Name: "agents-sdk", Type: "SLASH_COMMAND_TYPE_SKILL", PluginName: "cloudflare"},
+		},
+		ScheduleType:    "interval",
+		IntervalSeconds: 1800,
+		Enabled:         true,
+	}
+	if err := SaveHostingTask(task); err != nil {
+		t.Fatalf("SaveHostingTask insert failed: %v", err)
+	}
+	defer func() {
+		_ = DeleteHostingTask(task.ID)
+	}()
+
+	got, err := GetHostingTask(task.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetHostingTask failed: got=%+v err=%v", got, err)
+	}
+	if !got.EnableGoal || got.SlashCommand != "plan" || len(got.SlashCommands) != 3 || got.SlashCommands[2].Name != "agents-sdk" || got.SlashCommands[2].PluginName != "cloudflare" {
+		t.Fatalf("unexpected multi slash command roundtrip: %+v", got)
+	}
+
+	got.SlashCommand = ""
+	got.SlashCommandType = ""
+	got.SlashCommandPlugin = ""
+	got.SlashCommands = []HostingSlashCommand{}
+	got.EnableGoal = false
+	if err := SaveHostingTask(got); err != nil {
+		t.Fatalf("SaveHostingTask update clear failed: %v", err)
+	}
+	cleared, err := GetHostingTask(task.ID)
+	if err != nil || cleared == nil || cleared.EnableGoal || cleared.SlashCommand != "" || cleared.SlashCommandPlugin != "" || cleared.SlashCommands == nil || len(cleared.SlashCommands) != 0 {
+		t.Fatalf("expected cleared slash command fields (explicit empty slice), got %+v err=%v", cleared, err)
+	}
+}

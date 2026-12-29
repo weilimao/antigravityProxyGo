@@ -441,3 +441,100 @@ func jsonInt64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestMCPTools_SaveTaskSlashCommandCompatibility(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := db.InitDB(tmpDir); err != nil {
+		t.Fatalf("InitDB failed: %v", err)
+	}
+	defer db.CloseDB()
+
+	d := NewDispatcher(newStubHostingService(), "1.9.0")
+
+	// 1. 新建任务传入插件指令 -> enableGoal 自动为 false
+	_, _, err := d.HandleRaw(context.Background(), []byte(`{
+		"jsonrpc":"2.0","id":20,"method":"tools/call",
+		"params":{
+			"name":"hosting_save_task",
+			"arguments":{
+				"name":"Slash Task",
+				"workspacePath":"e:\\GPT\\demo",
+				"prompt":"Run skill",
+				"slashCommand":"agents-sdk",
+				"slashCommandType":"SLASH_COMMAND_TYPE_SKILL",
+				"slashCommandPlugin":"cloudflare"
+			}
+		}
+	}`))
+	if err != nil {
+		t.Fatalf("save slash task failed: %v", err)
+	}
+	tasks, err := db.ListHostingTasks()
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got len=%d err=%v", len(tasks), err)
+	}
+	taskID := tasks[0].ID
+	defer func() {
+		_ = db.DeleteHostingTask(taskID)
+	}()
+	if tasks[0].EnableGoal || tasks[0].SlashCommand != "agents-sdk" || tasks[0].SlashCommandPlugin != "cloudflare" {
+		t.Fatalf("unexpected saved slash command task: %+v", tasks[0])
+	}
+
+	// 2. 仅更新 prompt（不传 slashCommand 也不传 enableGoal）-> 保留原指令
+	_, _, _ = d.HandleRaw(context.Background(), []byte(
+		`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"hosting_save_task","arguments":{"id":`+jsonInt64(taskID)+`,"prompt":"Updated"}}}`,
+	))
+	gotKeep, _ := db.GetHostingTask(taskID)
+	if gotKeep.SlashCommand != "agents-sdk" || gotKeep.SlashCommandPlugin != "cloudflare" {
+		t.Fatalf("expected slash command preserved on partial update, got %+v", gotKeep)
+	}
+
+	// 3. 旧调用方仅传 enableGoal=true -> 切换为系统 /goal
+	_, _, _ = d.HandleRaw(context.Background(), []byte(
+		`{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"hosting_save_task","arguments":{"id":`+jsonInt64(taskID)+`,"enableGoal":true}}}`,
+	))
+	gotGoal, _ := db.GetHostingTask(taskID)
+	if !gotGoal.EnableGoal || gotGoal.SlashCommand != "goal" || gotGoal.SlashCommandType != hosting.SlashCommandTypeSystem || gotGoal.SlashCommandPlugin != "" {
+		t.Fatalf("expected legacy enableGoal=true to switch to system /goal, got %+v", gotGoal)
+	}
+
+	// 4. 传入 slashCommands 多指令数组（/goal 在第二位仍应使 enableGoal=true）
+	_, _, _ = d.HandleRaw(context.Background(), []byte(
+		`{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"hosting_save_task","arguments":{"id":`+jsonInt64(taskID)+`,"slashCommands":[{"name":"plan","type":"SLASH_COMMAND_TYPE_SYSTEM"},{"name":"goal","type":"SLASH_COMMAND_TYPE_SYSTEM"},{"name":"agents-sdk","type":"SLASH_COMMAND_TYPE_SKILL","pluginName":"cloudflare"}]}}}`,
+	))
+	gotMulti, _ := db.GetHostingTask(taskID)
+	if !gotMulti.EnableGoal || gotMulti.SlashCommand != "plan" || len(gotMulti.SlashCommands) != 3 || gotMulti.SlashCommands[2].PluginName != "cloudflare" {
+		t.Fatalf("expected saved multi slashCommands with enableGoal=true, got %+v", gotMulti)
+	}
+
+	// 5. 部分更新（仅改 prompt）必须保留全部多指令
+	_, _, _ = d.HandleRaw(context.Background(), []byte(
+		`{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"hosting_save_task","arguments":{"id":`+jsonInt64(taskID)+`,"prompt":"Keep multi"}}}`,
+	))
+	gotKeepMulti, _ := db.GetHostingTask(taskID)
+	if len(gotKeepMulti.SlashCommands) != 3 || !gotKeepMulti.EnableGoal {
+		t.Fatalf("expected multi slashCommands preserved on partial update, got %+v", gotKeepMulti)
+	}
+
+	// 6. 传入 slashCommands=[] -> 清空为普通对话模式
+	_, _, _ = d.HandleRaw(context.Background(), []byte(
+		`{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"hosting_save_task","arguments":{"id":`+jsonInt64(taskID)+`,"slashCommands":[]}}}`,
+	))
+	gotClearMulti, _ := db.GetHostingTask(taskID)
+	if gotClearMulti.EnableGoal || gotClearMulti.SlashCommand != "" || len(gotClearMulti.SlashCommands) != 0 {
+		t.Fatalf("expected empty slashCommands array to clear to standard mode, got %+v", gotClearMulti)
+	}
+
+	// 7. 传入 slashCommand="" -> 兼容旧单指令清空语义
+	_, _, _ = d.HandleRaw(context.Background(), []byte(
+		`{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"hosting_save_task","arguments":{"id":`+jsonInt64(taskID)+`,"enableGoal":true}}}`,
+	))
+	_, _, _ = d.HandleRaw(context.Background(), []byte(
+		`{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"hosting_save_task","arguments":{"id":`+jsonInt64(taskID)+`,"slashCommand":""}}}`,
+	))
+	gotClear, _ := db.GetHostingTask(taskID)
+	if gotClear.EnableGoal || gotClear.SlashCommand != "" || gotClear.SlashCommandType != "" || gotClear.SlashCommandPlugin != "" {
+		t.Fatalf("expected empty slashCommand to clear to standard mode, got %+v", gotClear)
+	}
+}

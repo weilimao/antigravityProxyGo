@@ -67,6 +67,45 @@ export interface ModelCatalog {
   orchestrator: OrchestratorCatalog;
 }
 
+export type SlashCommandCategory = 'system' | 'workflow' | 'user' | 'plugin' | 'builtin' | 'other';
+
+export interface SlashCommandEntry {
+  key: string;
+  name: string;
+  displayName?: string;
+  title?: string;
+  description?: string;
+  category: SlashCommandCategory;
+  type: string;
+  icon?: string;
+  pluginName?: string;
+  pluginLabel?: string;
+  definitionPath?: string;
+  hasText: boolean;
+  isFallback?: boolean;
+}
+
+export interface SlashCommandCatalog {
+  online: boolean;
+  error?: string;
+  workspaceUri?: string;
+  commands: SlashCommandEntry[];
+  fetchedAt: string;
+}
+
+export interface SlashCommandRef {
+  name: string;
+  type?: string;
+  pluginName?: string;
+}
+
+export interface SlashCommandSelection {
+  slashCommand: string;
+  slashCommandType: string;
+  slashCommandPlugin: string;
+  enableGoal: boolean;
+}
+
 export type HostingConcurrencyPolicy = 'self' | 'allow' | 'workspace';
 
 export type HostingAIPromptFallback = 'fallback' | 'skip';
@@ -80,6 +119,10 @@ export interface HostingTask {
   modelId: string;
   executionModelId?: string;
   enableGoal: boolean;
+  slashCommand?: string;
+  slashCommandType?: string;
+  slashCommandPlugin?: string;
+  slashCommands?: SlashCommandRef[];
   scheduleType: 'interval' | 'daily';
   intervalSeconds: number;
   dailyTime: string;

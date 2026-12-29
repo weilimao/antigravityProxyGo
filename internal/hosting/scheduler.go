@@ -337,16 +337,14 @@ func (s *Scheduler) executeTask(task db.HostingTask, triggerSource string) {
 	dispatchCtx, dispatchCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer dispatchCancel()
 
-	cascadeID, err := s.client.DispatchGoalTaskWithExecutor(dispatchCtx, task.WorkspaceURI, effectivePrompt, task.ModelID, task.ExecutionModelID, task.EnableGoal)
+	slashRefs := SlashCommandRefsFromTask(task.SlashCommands, task.SlashCommand, task.SlashCommandType, task.SlashCommandPlugin, task.EnableGoal)
+	cascadeID, err := s.client.DispatchTaskWithCommands(dispatchCtx, task.WorkspaceURI, effectivePrompt, task.ModelID, task.ExecutionModelID, slashRefs)
 	if err != nil {
 		s.recordFailure(&task, nextRun, now, triggerSource, cascadeID, err.Error())
 		return
 	}
 
-	goalTag := "普通模式"
-	if task.EnableGoal {
-		goalTag = "/goal 托管模式"
-	}
+	goalTag := FormatSlashCommandSummary(slashRefs)
 	msg := fmt.Sprintf("已成功向工作区 [%s] 派发 %s 任务 (会话 %s)", task.WorkspacePath, goalTag, cascadeID)
 	if strings.TrimSpace(task.ExecutionModelID) != "" {
 		msg += fmt.Sprintf("（Orchestrator 执行器: %s）", strings.TrimSpace(task.ExecutionModelID))

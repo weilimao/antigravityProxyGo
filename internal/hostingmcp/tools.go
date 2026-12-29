@@ -106,7 +106,23 @@ func listToolDefinitions() []mcpTool {
 					"prompt":            map[string]any{"type": "string", "description": "派发给 Antigravity 的任务指令"},
 					"modelId":           map[string]any{"type": "string", "description": "可选模型 ID，空串跟随客户端默认"},
 					"executionModelId":  map[string]any{"type": "string", "description": "可选：Orchestrator 自定义规划器/执行器组合时传入执行器模型 ID（如 planExecuteConfig.executionModel）；普通模型或预设 Orchestrator 应留空"},
-					"enableGoal":        map[string]any{"type": "boolean", "description": "是否启用 /goal 长程托管模式"},
+					"enableGoal":        map[string]any{"type": "boolean", "description": "是否启用 /goal 长程托管模式（未传 slashCommand 时兼容旧调用）"},
+					"slashCommand":       map[string]any{"type": "string", "description": "可选：单个 Antigravity 斜杠指令名称（未传 slashCommands 时兼容单选；传空串表示普通对话模式）"},
+					"slashCommandType":   map[string]any{"type": "string", "description": "可选：斜杠指令类型（如 SLASH_COMMAND_TYPE_SYSTEM、SLASH_COMMAND_TYPE_SKILL、SLASH_COMMAND_TYPE_WORKFLOW）"},
+					"slashCommandPlugin": map[string]any{"type": "string", "description": "可选：当指令来自插件时指定插件名称（如 cloudflare、figma）以消歧同名指令"},
+					"slashCommands": map[string]any{
+						"type":        "array",
+						"description": "可选：按顺序叠加挂载的多个 Antigravity 斜杠指令列表（如 [{name:'goal',type:'SLASH_COMMAND_TYPE_SYSTEM'},{name:'kdocs',type:'SLASH_COMMAND_TYPE_SKILL'}]；传空数组 [] 清空为普通对话模式）",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"name":       map[string]any{"type": "string", "description": "斜杠指令名称（不带前导 /）"},
+								"type":       map[string]any{"type": "string", "description": "指令类型（可选）"},
+								"pluginName": map[string]any{"type": "string", "description": "插件名（可选，用于同名消歧）"},
+							},
+							"required": []string{"name"},
+						},
+					},
 					"scheduleType":      map[string]any{"type": "string", "enum": []string{"interval", "daily"}, "description": "调度模式"},
 					"intervalSeconds":   map[string]any{"type": "integer", "description": "interval 模式下的间隔秒数（最低 60）"},
 					"dailyTime":         map[string]any{"type": "string", "description": "daily 模式下的每日执行时间 HH:MM"},
@@ -335,6 +351,10 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 		ModelID               *string `json:"modelId"`
 		ExecutionModelID      *string `json:"executionModelId"`
 		EnableGoal            *bool   `json:"enableGoal"`
+		SlashCommand          *string                   `json:"slashCommand"`
+		SlashCommandType      *string                   `json:"slashCommandType"`
+		SlashCommandPlugin    *string                   `json:"slashCommandPlugin"`
+		SlashCommands         *[]db.HostingSlashCommand `json:"slashCommands"`
 		ScheduleType      *string `json:"scheduleType"`
 		IntervalSeconds   *int    `json:"intervalSeconds"`
 		DailyTime         *string `json:"dailyTime"`
@@ -365,6 +385,9 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 	} else {
 		task = db.HostingTask{
 			EnableGoal:        true,
+			SlashCommand:      "goal",
+			SlashCommandType:  hosting.SlashCommandTypeSystem,
+			SlashCommands:     []db.HostingSlashCommand{{Name: "goal", Type: hosting.SlashCommandTypeSystem}},
 			ScheduleType:      "interval",
 			IntervalSeconds:   1800,
 			DailyTime:         "02:00",
@@ -414,8 +437,38 @@ func (d *Dispatcher) toolSaveTask(ctx context.Context, rawArgs json.RawMessage) 
 	if task.ModelID == "" {
 		task.ExecutionModelID = ""
 	}
-	if args.EnableGoal != nil {
-		task.EnableGoal = *args.EnableGoal
+	if args.SlashCommands != nil {
+		rawRefs := make([]hosting.SlashCommandRef, 0, len(*args.SlashCommands))
+		for _, c := range *args.SlashCommands {
+			rawRefs = append(rawRefs, hosting.SlashCommandRef{
+				Name:       c.Name,
+				Type:       c.Type,
+				PluginName: c.PluginName,
+			})
+		}
+		task.SlashCommands, task.SlashCommand, task.SlashCommandType, task.SlashCommandPlugin, task.EnableGoal = hosting.NormalizeSlashCommandListFields(rawRefs)
+	} else if args.SlashCommand != nil {
+		rawType := ""
+		rawPlugin := ""
+		if args.SlashCommandType != nil {
+			rawType = *args.SlashCommandType
+		}
+		if args.SlashCommandPlugin != nil {
+			rawPlugin = *args.SlashCommandPlugin
+		}
+		single := hosting.SlashCommandRefFromTask(*args.SlashCommand, rawType, rawPlugin, false)
+		var rawRefs []hosting.SlashCommandRef
+		if single.Name != "" {
+			rawRefs = []hosting.SlashCommandRef{single}
+		}
+		task.SlashCommands, task.SlashCommand, task.SlashCommandType, task.SlashCommandPlugin, task.EnableGoal = hosting.NormalizeSlashCommandListFields(rawRefs)
+	} else if args.EnableGoal != nil {
+		single := hosting.SlashCommandRefFromTask("", "", "", *args.EnableGoal)
+		var rawRefs []hosting.SlashCommandRef
+		if single.Name != "" {
+			rawRefs = []hosting.SlashCommandRef{single}
+		}
+		task.SlashCommands, task.SlashCommand, task.SlashCommandType, task.SlashCommandPlugin, task.EnableGoal = hosting.NormalizeSlashCommandListFields(rawRefs)
 	}
 	if args.ScheduleType != nil {
 		if *args.ScheduleType == "daily" {

@@ -194,6 +194,10 @@ func runMigrations(db *sql.DB, dataDir string) error {
 			model_id TEXT NOT NULL DEFAULT '',
 			execution_model_id TEXT NOT NULL DEFAULT '',
 			enable_goal INTEGER NOT NULL DEFAULT 1,
+			slash_command TEXT NOT NULL DEFAULT '',
+			slash_command_type TEXT NOT NULL DEFAULT '',
+			slash_command_plugin TEXT NOT NULL DEFAULT '',
+			slash_commands_json TEXT NOT NULL DEFAULT '',
 			schedule_type TEXT NOT NULL DEFAULT 'interval',
 			interval_seconds INTEGER NOT NULL DEFAULT 3600,
 			daily_time TEXT NOT NULL DEFAULT '02:00',
@@ -278,6 +282,11 @@ func runMigrations(db *sql.DB, dataDir string) error {
 	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN ai_prompt_model TEXT NOT NULL DEFAULT '';`)
 	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN ai_prompt_fallback TEXT NOT NULL DEFAULT 'fallback';`)
 	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN execution_model_id TEXT NOT NULL DEFAULT '';`)
+	// hosting_tasks: 存量数据库平滑升级, 补充斜杠指令字段（与 enable_goal 双向兼容）
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN slash_command TEXT NOT NULL DEFAULT '';`)
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN slash_command_type TEXT NOT NULL DEFAULT '';`)
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN slash_command_plugin TEXT NOT NULL DEFAULT '';`)
+	_, _ = db.Exec(`ALTER TABLE hosting_tasks ADD COLUMN slash_commands_json TEXT NOT NULL DEFAULT '';`)
 
 	// --- Versioned Migrations ---
 	migrationVersion := getMigrationVersion(db)
