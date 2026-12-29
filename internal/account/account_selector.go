@@ -540,6 +540,8 @@ func (m *Manager) UpdateAccountCooldownFromQuota(id string, buckets []QuotaBucke
 		}
 	}
 
+	windowSnapshots := collectCategoryWindowSnapshots(buckets, classifyBucket)
+
 	m.Lock()
 	defer m.Unlock()
 
@@ -556,6 +558,7 @@ func (m *Manager) UpdateAccountCooldownFromQuota(id string, buckets []QuotaBucke
 	}
 
 	m.recordCategoryQuotasLocked(id, catMinFrac)
+	m.recordCategoryWindowQuotasLocked(id, windowSnapshots)
 
 	if acc.Cooldowns == nil {
 		acc.Cooldowns = make(map[string]int64)

@@ -32,8 +32,9 @@ func NewManager() *Manager {
 		accounts:      make([]*Account, 0),
 		twofaAccounts: make([]*Account, 0),
 		activeChannel:  "antigravity",
-		errorCounts:    make(map[string]int),
-		categoryQuotas: make(map[string]map[string]float64),
+		errorCounts:          make(map[string]int),
+		categoryQuotas:       make(map[string]map[string]float64),
+		categoryWindowQuotas: make(map[string]map[string]map[string]quotaWindowSnapshot),
 		concurrency:    NewConcurrency(),
 		idEpoch:       randEpochSeed(),
 	}

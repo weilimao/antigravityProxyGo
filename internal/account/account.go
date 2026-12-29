@@ -368,7 +368,10 @@ type Manager struct {
 	errorCounts        map[string]int // accountId -> error count
 	// categoryQuotas 记录各账号最近一次配额刷新中各模型家族(gemini/claude/argon/nvidia)的最小剩余比例 [0, 1]，
 	// 纯内存缓存不落盘，供代理层号池聚合配额投影消除单号低残值导致的配额倒挂。
-	categoryQuotas     map[string]map[string]float64
+	categoryQuotas map[string]map[string]float64
+	// categoryWindowQuotas 记录各账号各模型家族按时间窗口(weekly/five_hour)拆分的剩余比例与 resetTime，
+	// 纯内存缓存不落盘，供 retrieveUserQuota* 弹窗投影区分周/5小时额度并对齐重置时间。
+	categoryWindowQuotas map[string]map[string]map[string]quotaWindowSnapshot
 	refreshLocks       sync.Map       // accountId -> *sync.Mutex (Double-Checked Locking)
 	cooldownTicker     *time.Ticker
 	cooldownStop       chan struct{}

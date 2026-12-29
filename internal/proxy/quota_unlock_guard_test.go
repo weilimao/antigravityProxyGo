@@ -489,6 +489,7 @@ func TestUnlockAICodeGetUserQuotaSummary(t *testing.T) {
 func TestUnlockFetchAvailableModels_NoQuotaInversion(t *testing.T) {
 	accMgr := account.NewManager()
 	accMgr.Init(t.TempDir())
+	t.Cleanup(func() { time.Sleep(150 * time.Millisecond) })
 	accMgr.SetActiveChannel("antigravity")
 	accMgr.SetPoolMode(true)
 
@@ -722,5 +723,216 @@ func TestProxyEndToEnd_RemoteRelayNormalizesLowResidualQuota(t *testing.T) {
 	}
 	if parsed.Models["gemini-4-neon-xhigh"].QuotaInfo.RemainingFraction != 1.0 || parsed.Models["claude-opus-5-5-high"].QuotaInfo.RemainingFraction != 1.0 {
 		t.Fatalf("expected remote relay to normalize both 0.06 and 0.0 to 1.0, got %s", rec.Body.String())
+	}
+}
+
+func TestUnlockRetrieveUserQuotaSummary_SingleAccountPerWindowAndResetTime(t *testing.T) {
+	accMgr := account.NewManager()
+	accMgr.Init(t.TempDir())
+	t.Cleanup(func() { time.Sleep(150 * time.Millisecond) })
+	accMgr.SetActiveChannel("antigravity")
+	accMgr.SetPoolMode(true)
+
+	now := time.Now().UTC()
+	activeGemWeeklyReset := now.Add(6 * time.Minute).Format(time.RFC3339)
+	activeGem5hReset := now.Add(2*time.Hour + 13*time.Minute).Format(time.RFC3339)
+	activeClaudeWeeklyReset := now.Add(93 * time.Hour).Format(time.RFC3339)
+	activeClaude5hReset := now.Add(4*time.Hour + 20*time.Minute).Format(time.RFC3339)
+	disabledGemWeeklyReset := now.Add(115 * time.Hour).Format(time.RFC3339)
+	disabledClaudeWeeklyReset := now.Add(66 * time.Hour).Format(time.RFC3339)
+
+	// 复现真实场景：仅启用 nyou6491，weilimao0714 已禁用但客户端仍以其登录态查询 retrieveUserQuotaSummary
+	accMgr.AddAccount(&account.Account{ID: "active", Email: "nyou6491@gmail.com", Provider: "antigravity", AccessToken: "ya29.active", Enabled: true})
+	accMgr.AddAccount(&account.Account{ID: "disabled", Email: "weilimao0714@gmail.com", Provider: "antigravity", AccessToken: "ya29.disabled", Enabled: false})
+
+	accMgr.UpdateAccountCooldownFromQuota("active", []account.QuotaBucket{
+		{Group: "Gemini Models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.5481, RemainPercent: 55, ResetTime: activeGemWeeklyReset},
+		{Group: "Gemini Models", ModelID: "Five Hour Limit Remaining", RemainingFraction: 0.2726, RemainPercent: 27, ResetTime: activeGem5hReset},
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.50, RemainPercent: 50, ResetTime: activeClaudeWeeklyReset},
+		{Group: "Claude and GPT models", ModelID: "Five Hour Limit Remaining", RemainingFraction: 1.0, RemainPercent: 100, ResetTime: activeClaude5hReset},
+	})
+	accMgr.UpdateAccountCooldownFromQuota("disabled", []account.QuotaBucket{
+		{Group: "Gemini Models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.9959, RemainPercent: 100, ResetTime: disabledGemWeeklyReset},
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.0, RemainPercent: 0, ResetTime: disabledClaudeWeeklyReset},
+	})
+
+	h := newQuotaUnlockTestHandler(t, accMgr, nil)
+
+	// 1. retrieveUserQuotaSummary 响应必须按窗口独立投影并对齐启用账号的 resetTime
+	raw := []byte(`{
+		"quotaSummaries": [
+			{"model": "Gemini Weekly Quota", "usedFraction": 0.0041},
+			{"model": "Gemini 5-Hour Quota", "usedFraction": 0.0163},
+			{"model": "Claude Weekly Quota", "usedFraction": 1.0, "resetTime": "` + disabledClaudeWeeklyReset + `"},
+			{"model": "Claude 5-Hour Quota", "usedFraction": 0.0}
+		],
+		"groups": [
+			{
+				"displayName": "Gemini Models",
+				"buckets": [
+					{"displayName": "Weekly Limit", "remainingFraction": 0.9959, "resetTime": "` + disabledGemWeeklyReset + `"},
+					{"displayName": "Five Hour Limit", "remainingFraction": 0.9837}
+				]
+			},
+			{
+				"displayName": "Claude and GPT models",
+				"buckets": [
+					{"displayName": "Weekly Limit", "remainingFraction": 0.0, "resetTime": "` + disabledClaudeWeeklyReset + `"},
+					{"displayName": "Five Hour Limit", "remainingFraction": 1.0}
+				]
+			}
+		]
+	}`)
+
+	out, _, changed := h.unlockQuotaResponseIfNeeded("daily-cloudcode-pa.googleapis.com", "/v1internal:retrieveUserQuotaSummary", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, raw)
+	if !changed {
+		t.Fatalf("expected retrieveUserQuotaSummary rewritten for single active account")
+	}
+
+	var parsed struct {
+		QuotaSummaries []struct {
+			Model        string  `json:"model"`
+			UsedFraction float64 `json:"usedFraction"`
+			ResetTime    string  `json:"resetTime"`
+		} `json:"quotaSummaries"`
+		Groups []struct {
+			DisplayName string `json:"displayName"`
+			Buckets     []struct {
+				DisplayName       string  `json:"displayName"`
+				RemainingFraction float64 `json:"remainingFraction"`
+				ResetTime         string  `json:"resetTime"`
+			} `json:"buckets"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+
+	if parsed.Groups[0].Buckets[0].RemainingFraction != 0.5481 || parsed.Groups[0].Buckets[0].ResetTime != activeGemWeeklyReset {
+		t.Fatalf("unexpected Gemini Weekly bucket: %+v", parsed.Groups[0].Buckets[0])
+	}
+	if parsed.Groups[0].Buckets[1].RemainingFraction != 0.2726 || parsed.Groups[0].Buckets[1].ResetTime != activeGem5hReset {
+		t.Fatalf("unexpected Gemini 5h bucket: %+v", parsed.Groups[0].Buckets[1])
+	}
+	if parsed.Groups[1].Buckets[0].RemainingFraction != 0.50 || parsed.Groups[1].Buckets[0].ResetTime != activeClaudeWeeklyReset {
+		t.Fatalf("unexpected Claude Weekly bucket: %+v", parsed.Groups[1].Buckets[0])
+	}
+	if parsed.Groups[1].Buckets[1].RemainingFraction != 1.0 || parsed.Groups[1].Buckets[1].ResetTime != activeClaude5hReset {
+		t.Fatalf("unexpected Claude 5h bucket: %+v", parsed.Groups[1].Buckets[1])
+	}
+
+	if parsed.QuotaSummaries[0].UsedFraction != 0.4519 || parsed.QuotaSummaries[0].ResetTime != "" {
+		t.Fatalf("unexpected Gemini Weekly summary: %+v", parsed.QuotaSummaries[0])
+	}
+	if parsed.QuotaSummaries[1].UsedFraction != 0.7274 {
+		t.Fatalf("unexpected Gemini 5h summary: %+v", parsed.QuotaSummaries[1])
+	}
+	if parsed.QuotaSummaries[2].UsedFraction != 0.50 || parsed.QuotaSummaries[2].ResetTime != activeClaudeWeeklyReset {
+		t.Fatalf("unexpected Claude Weekly summary: %+v", parsed.QuotaSummaries[2])
+	}
+	if parsed.QuotaSummaries[3].UsedFraction != 0.0 {
+		t.Fatalf("unexpected Claude 5h summary: %+v", parsed.QuotaSummaries[3])
+	}
+
+	// 2. fetchAvailableModels 门控仍按族级最小值投影（Gemini=0.2726, Claude=0.50）
+	modelsRaw := []byte(`{"models":{
+		"gemini-3.5-flash":{"quotaInfo":{"remainingFraction":0.99,"resetTime":"` + disabledGemWeeklyReset + `"}},
+		"claude-opus-4-5":{"quotaInfo":{"remainingFraction":0.0,"resetTime":"` + disabledClaudeWeeklyReset + `"}}
+	}}`)
+	modelsOut, _, modelsChanged := h.unlockQuotaResponseIfNeeded("daily-cloudcode-pa.googleapis.com", "/v1internal:fetchAvailableModels", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, modelsRaw)
+	if !modelsChanged {
+		t.Fatalf("expected fetchAvailableModels rewritten")
+	}
+	var modelsParsed struct {
+		Models map[string]struct {
+			QuotaInfo struct {
+				RemainingFraction float64 `json:"remainingFraction"`
+			} `json:"quotaInfo"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(modelsOut, &modelsParsed); err != nil {
+		t.Fatalf("unmarshal models failed: %v", err)
+	}
+	if modelsParsed.Models["gemini-3.5-flash"].QuotaInfo.RemainingFraction != 0.2726 {
+		t.Fatalf("expected fetchAvailableModels gemini family min 0.2726, got %v", modelsParsed.Models["gemini-3.5-flash"].QuotaInfo.RemainingFraction)
+	}
+	if modelsParsed.Models["claude-opus-4-5"].QuotaInfo.RemainingFraction != 0.50 {
+		t.Fatalf("expected fetchAvailableModels claude family min 0.50, got %v", modelsParsed.Models["claude-opus-4-5"].QuotaInfo.RemainingFraction)
+	}
+}
+
+func TestUnlockRetrieveUserQuotaSummary_MultiAccountPerWindowAndMock(t *testing.T) {
+	accMgr := account.NewManager()
+	accMgr.Init(t.TempDir())
+	t.Cleanup(func() { time.Sleep(150 * time.Millisecond) })
+	accMgr.SetActiveChannel("antigravity")
+	accMgr.SetPoolMode(true)
+
+	now := time.Now().UTC()
+	r1w := now.Add(20 * time.Hour).Format(time.RFC3339)
+	r2w := now.Add(5 * time.Hour).Format(time.RFC3339)
+	r15h := now.Add(3 * time.Hour).Format(time.RFC3339)
+	r25h := now.Add(1 * time.Hour).Format(time.RFC3339)
+	rClaudeW := now.Add(48 * time.Hour).Format(time.RFC3339)
+	rClaude5h := now.Add(4 * time.Hour).Format(time.RFC3339)
+
+	accMgr.AddAccount(&account.Account{ID: "m1", Email: "m1@gmail.com", Provider: "antigravity", AccessToken: "ya29.m1", Enabled: true})
+	accMgr.AddAccount(&account.Account{ID: "m2", Email: "m2@gmail.com", Provider: "antigravity", AccessToken: "ya29.m2", Enabled: true})
+	accMgr.UpdateAccountCooldownFromQuota("m1", []account.QuotaBucket{
+		{Group: "Gemini Models", ModelID: "Weekly Limit", RemainingFraction: 0.40, RemainPercent: 40, ResetTime: r1w},
+		{Group: "Gemini Models", ModelID: "Five Hour Limit", RemainingFraction: 0.25, RemainPercent: 25, ResetTime: r15h},
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit", RemainingFraction: 0.30, RemainPercent: 30, ResetTime: rClaudeW},
+		{Group: "Claude and GPT models", ModelID: "Five Hour Limit", RemainingFraction: 0.80, RemainPercent: 80, ResetTime: rClaude5h},
+	})
+	accMgr.UpdateAccountCooldownFromQuota("m2", []account.QuotaBucket{
+		{Group: "Gemini Models", ModelID: "Weekly Limit", RemainingFraction: 0.35, RemainPercent: 35, ResetTime: r2w},
+		{Group: "Gemini Models", ModelID: "Five Hour Limit", RemainingFraction: 0.15, RemainPercent: 15, ResetTime: r25h},
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit", RemainingFraction: 0.20, RemainPercent: 20, ResetTime: r1w},
+		{Group: "Claude and GPT models", ModelID: "Five Hour Limit", RemainingFraction: 0.50, RemainPercent: 50, ResetTime: r15h},
+	})
+
+	h := newQuotaUnlockTestHandler(t, accMgr, nil)
+
+	// 1. 429 Mock 按窗口独立填充并附带最早未来 resetTime
+	mockBytes := h.buildPoolAwareRetrieveUserQuotaMockResponse("/v1internal:retrieveUserQuotaSummary")
+	var parsed struct {
+		QuotaSummaries []struct {
+			Model        string  `json:"model"`
+			UsedFraction float64 `json:"usedFraction"`
+		} `json:"quotaSummaries"`
+		Groups []struct {
+			DisplayName string `json:"displayName"`
+			Buckets     []struct {
+				DisplayName       string  `json:"displayName"`
+				RemainingFraction float64 `json:"remainingFraction"`
+				ResetTime         string  `json:"resetTime"`
+			} `json:"buckets"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal(mockBytes, &parsed); err != nil {
+		t.Fatalf("unmarshal 429 mock failed: %v", err)
+	}
+
+	if parsed.Groups[0].Buckets[0].RemainingFraction != 0.75 || parsed.Groups[0].Buckets[0].ResetTime != r2w {
+		t.Fatalf("unexpected mock Gemini Weekly: %+v", parsed.Groups[0].Buckets[0])
+	}
+	if parsed.Groups[0].Buckets[1].RemainingFraction != 0.40 || parsed.Groups[0].Buckets[1].ResetTime != r25h {
+		t.Fatalf("unexpected mock Gemini 5h: %+v", parsed.Groups[0].Buckets[1])
+	}
+	if parsed.Groups[1].Buckets[0].RemainingFraction != 0.50 || parsed.Groups[1].Buckets[0].ResetTime != r1w {
+		t.Fatalf("unexpected mock Claude Weekly: %+v", parsed.Groups[1].Buckets[0])
+	}
+	if parsed.Groups[1].Buckets[1].RemainingFraction != 1.0 || parsed.Groups[1].Buckets[1].ResetTime != r15h {
+		t.Fatalf("unexpected mock Claude 5h: %+v", parsed.Groups[1].Buckets[1])
+	}
+	if parsed.QuotaSummaries[0].UsedFraction != 0.25 || parsed.QuotaSummaries[1].UsedFraction != 0.60 || parsed.QuotaSummaries[2].UsedFraction != 0.50 || parsed.QuotaSummaries[3].UsedFraction != 0.0 {
+		t.Fatalf("unexpected mock quotaSummaries: %+v", parsed.QuotaSummaries)
+	}
+
+	// 2. 未知窗口 (Daily) 回退至族级最小聚合 (m1: 0.25 + m2: 0.15 = 0.40)
+	dailyRaw := []byte(`{"groups":[{"displayName":"Gemini Models","buckets":[{"displayName":"Daily","remainingFraction":0.05}]}]}`)
+	dailyOut, _, dailyChanged := h.unlockQuotaResponseIfNeeded("aicode.googleapis.com", "/v1main/quota_status", http.StatusOK, map[string][]string{"Content-Type": {"application/json"}}, dailyRaw)
+	if !dailyChanged || !strings.Contains(string(dailyOut), `"remainingFraction":0.4`) {
+		t.Fatalf("expected unknown Daily window fallback to family sum 0.4, got changed=%v body=%s", dailyChanged, string(dailyOut))
 	}
 }

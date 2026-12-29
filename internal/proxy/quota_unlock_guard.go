@@ -190,6 +190,24 @@ func (h *ProxyHandler) resolvePoolQuotaState(modelID string) account.PoolQuotaSt
 	}
 }
 
+// resolvePoolQuotaWindowState 解析指定模型与时间窗口（weekly / five_hour）在当前代理模式下的聚合配额状态。
+// 当远程中继激活、直连模式、modelID 为空或未识别出时间窗口时，保持与 resolvePoolQuotaState 完全一致的语义。
+func (h *ProxyHandler) resolvePoolQuotaWindowState(modelID, window string) account.PoolQuotaState {
+	if h == nil {
+		return account.PoolQuotaState{}
+	}
+	if h.isRemoteRelayActive() {
+		return account.PoolQuotaState{RemainingFraction: 1.0, HasHealthy: true}
+	}
+	if h.accountMgr == nil || !h.accountMgr.IsPoolModeForActiveChannel() {
+		return account.PoolQuotaState{}
+	}
+	if strings.TrimSpace(modelID) == "" || strings.TrimSpace(window) == account.QuotaWindowAll {
+		return h.resolvePoolQuotaState(modelID)
+	}
+	return h.accountMgr.GetPoolQuotaWindowState(h.getGoogleChannel(), modelID, window)
+}
+
 // unlockQuotaResponseIfNeeded 对 200 OK 的模型列表与配额汇总响应执行号池可用性感知投影，
 // 消除单号低残值（如 6%）与归零模型解锁（100%）并存导致的配额倒挂。
 // 返回更新后的 (body, headers, changed)。未命中或无需改写时零分配原样返回。
@@ -301,19 +319,23 @@ func (h *ProxyHandler) unlockQuotaBucketsPayload(payload map[string]interface{},
 			}
 			modelLabel, _ := sMap["model"].(string)
 			probeModel := inferQuotaProbeModelFromLabels(modelLabel, parentHint)
-			state := h.resolvePoolQuotaState(probeModel)
+			window := account.InferQuotaWindow(modelLabel, parentHint)
+			state := h.resolvePoolQuotaWindowState(probeModel, window)
 			used, hasUsed := parseJSONFloatValue(sMap["usedFraction"])
-			if !hasUsed {
-				continue
-			}
-			if state.HasHealthy {
-				targetUsed := roundQuotaFraction(1.0 - state.RemainingFraction)
-				if math.Abs(used-targetUsed) > 1e-6 {
-					sMap["usedFraction"] = targetUsed
+			if hasUsed {
+				if state.HasHealthy {
+					targetUsed := roundQuotaFraction(1.0 - state.RemainingFraction)
+					if math.Abs(used-targetUsed) > 1e-6 {
+						sMap["usedFraction"] = targetUsed
+						unlocked++
+					}
+				} else if state.LongTermExhausted && used < 0.999 {
+					sMap["usedFraction"] = 1.0
 					unlocked++
 				}
-			} else if state.LongTermExhausted && used < 0.999 {
-				sMap["usedFraction"] = 1.0
+			}
+			if curReset, hasReset := sMap["resetTime"].(string); hasReset && state.ResetTime != "" && curReset != state.ResetTime && (state.HasHealthy || state.LongTermExhausted) {
+				sMap["resetTime"] = state.ResetTime
 				unlocked++
 			}
 		}
@@ -335,9 +357,11 @@ func (h *ProxyHandler) unlockBucketSlice(buckets []interface{}, groupHint string
 		displayName, _ := bMap["displayName"].(string)
 		bucketID, _ := bMap["bucketId"].(string)
 		probeModel := inferQuotaProbeModelFromLabels(modelID, groupHint, displayName, bucketID)
-		state := h.resolvePoolQuotaState(probeModel)
+		window := account.InferQuotaWindow(displayName, bucketID, modelID)
+		state := h.resolvePoolQuotaWindowState(probeModel, window)
 
 		rem, hasRem := parseJSONFloatValue(bMap["remainingFraction"])
+		curReset, hasResetStr := bMap["resetTime"].(string)
 		_, hasReset := bMap["resetTime"]
 		disabled, _ := bMap["disabled"].(bool)
 
@@ -351,11 +375,19 @@ func (h *ProxyHandler) unlockBucketSlice(buckets []interface{}, groupHint string
 				bMap["remainingFraction"] = target
 				unlocked++
 			}
+			if state.ResetTime != "" && (!hasResetStr || curReset != state.ResetTime) {
+				bMap["resetTime"] = state.ResetTime
+				unlocked++
+			}
 			continue
 		}
 		if state.LongTermExhausted {
 			if hasRem && rem > 0 {
 				bMap["remainingFraction"] = 0.0
+				unlocked++
+			}
+			if state.ResetTime != "" && (!hasResetStr || curReset != state.ResetTime) {
+				bMap["resetTime"] = state.ResetTime
 				unlocked++
 			}
 		}
@@ -372,40 +404,48 @@ func (h *ProxyHandler) buildPoolAwareRetrieveUserQuotaMockResponse(targetPath st
 	if h.isRemoteRelayActive() {
 		return buildRetrieveUserQuotaMockResponse(targetPath, true)
 	}
-	geminiState := h.resolvePoolQuotaState("gemini-3.5-flash")
-	claudeState := h.resolvePoolQuotaState("claude-opus-4-5")
+	geminiWeekly := h.resolvePoolQuotaWindowState("gemini-3.5-flash", account.QuotaWindowWeekly)
+	geminiFiveHour := h.resolvePoolQuotaWindowState("gemini-3.5-flash", account.QuotaWindowFiveHour)
+	claudeWeekly := h.resolvePoolQuotaWindowState("claude-opus-4-5", account.QuotaWindowWeekly)
+	claudeFiveHour := h.resolvePoolQuotaWindowState("claude-opus-4-5", account.QuotaWindowFiveHour)
 
-	geminiRem := 0.0
-	if geminiState.HasHealthy {
-		geminiRem = roundQuotaFraction(geminiState.RemainingFraction)
+	bucketRemaining := func(st account.PoolQuotaState) float64 {
+		if st.HasHealthy {
+			return roundQuotaFraction(st.RemainingFraction)
+		}
+		return 0.0
 	}
-	claudeRem := 0.0
-	if claudeState.HasHealthy {
-		claudeRem = roundQuotaFraction(claudeState.RemainingFraction)
+	newMockBucket := func(displayName string, st account.PoolQuotaState) map[string]interface{} {
+		b := map[string]interface{}{
+			"displayName":       displayName,
+			"remainingFraction": bucketRemaining(st),
+		}
+		if st.ResetTime != "" {
+			b["resetTime"] = st.ResetTime
+		}
+		return b
 	}
-	geminiUsed := roundQuotaFraction(1.0 - geminiRem)
-	claudeUsed := roundQuotaFraction(1.0 - claudeRem)
 
 	resp := map[string]interface{}{
 		"quotaSummaries": []interface{}{
-			map[string]interface{}{"model": "Gemini Weekly Quota", "usedFraction": geminiUsed},
-			map[string]interface{}{"model": "Gemini 5-Hour Quota", "usedFraction": geminiUsed},
-			map[string]interface{}{"model": "Claude Weekly Quota", "usedFraction": claudeUsed},
-			map[string]interface{}{"model": "Claude 5-Hour Quota", "usedFraction": claudeUsed},
+			map[string]interface{}{"model": "Gemini Weekly Quota", "usedFraction": roundQuotaFraction(1.0 - bucketRemaining(geminiWeekly))},
+			map[string]interface{}{"model": "Gemini 5-Hour Quota", "usedFraction": roundQuotaFraction(1.0 - bucketRemaining(geminiFiveHour))},
+			map[string]interface{}{"model": "Claude Weekly Quota", "usedFraction": roundQuotaFraction(1.0 - bucketRemaining(claudeWeekly))},
+			map[string]interface{}{"model": "Claude 5-Hour Quota", "usedFraction": roundQuotaFraction(1.0 - bucketRemaining(claudeFiveHour))},
 		},
 		"groups": []interface{}{
 			map[string]interface{}{
 				"displayName": "Gemini Models",
 				"buckets": []interface{}{
-					map[string]interface{}{"displayName": "Weekly Limit", "remainingFraction": geminiRem},
-					map[string]interface{}{"displayName": "Five Hour Limit", "remainingFraction": geminiRem},
+					newMockBucket("Weekly Limit", geminiWeekly),
+					newMockBucket("Five Hour Limit", geminiFiveHour),
 				},
 			},
 			map[string]interface{}{
 				"displayName": "Claude and GPT models",
 				"buckets": []interface{}{
-					map[string]interface{}{"displayName": "Weekly Limit", "remainingFraction": claudeRem},
-					map[string]interface{}{"displayName": "Five Hour Limit", "remainingFraction": claudeRem},
+					newMockBucket("Weekly Limit", claudeWeekly),
+					newMockBucket("Five Hour Limit", claudeFiveHour),
 				},
 			},
 		},

@@ -120,6 +120,7 @@ func TestPoolQuotaState_TransientVsLongTermExhausted(t *testing.T) {
 func TestPoolQuotaState_ClearAndRemoveCleanup(t *testing.T) {
 	mgr := NewManager()
 	mgr.Init(t.TempDir())
+	t.Cleanup(func() { time.Sleep(150 * time.Millisecond) })
 	mgr.SetActiveChannel("antigravity")
 	mgr.SetPoolMode(true)
 
@@ -133,25 +134,145 @@ func TestPoolQuotaState_ClearAndRemoveCleanup(t *testing.T) {
 		{Group: "Gemini Models", ModelID: "Five Hour Limit", RemainingFraction: 0.30, RemainPercent: 30},
 	})
 
-	// ClearAccountCooldown 应清理 c1 快照
+	// ClearAccountCooldown 应清理 c1 快照（含窗口级快照）
 	mgr.ClearAccountCooldown("c1")
 	mgr.RLock()
 	_, c1Exists := mgr.categoryQuotas["c1"]
+	_, c1WinExists := mgr.categoryWindowQuotas["c1"]
 	_, c2Exists := mgr.categoryQuotas["c2"]
+	_, c2WinExists := mgr.categoryWindowQuotas["c2"]
 	mgr.RUnlock()
-	if c1Exists {
-		t.Fatalf("expected c1 categoryQuotas cleared on ClearAccountCooldown")
+	if c1Exists || c1WinExists {
+		t.Fatalf("expected c1 categoryQuotas & categoryWindowQuotas cleared on ClearAccountCooldown")
 	}
-	if !c2Exists {
-		t.Fatalf("expected c2 categoryQuotas retained")
+	if !c2Exists || !c2WinExists {
+		t.Fatalf("expected c2 categoryQuotas & categoryWindowQuotas retained")
 	}
 
-	// RemoveAccount 应清理 c2 快照
+	// RemoveAccount 应清理 c2 快照（含窗口级快照）
 	mgr.RemoveAccount("c2")
 	mgr.RLock()
 	_, c2After := mgr.categoryQuotas["c2"]
+	_, c2WinAfter := mgr.categoryWindowQuotas["c2"]
 	mgr.RUnlock()
-	if c2After {
-		t.Fatalf("expected c2 categoryQuotas cleared on RemoveAccount")
+	if c2After || c2WinAfter {
+		t.Fatalf("expected c2 categoryQuotas & categoryWindowQuotas cleared on RemoveAccount")
+	}
+}
+
+func TestPoolQuotaState_InferQuotaWindow(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels []string
+		want   string
+	}{
+		{name: "weekly remaining", labels: []string{"Weekly Limit Remaining"}, want: QuotaWindowWeekly},
+		{name: "weekly quota summary", labels: []string{"Gemini Weekly Quota"}, want: QuotaWindowWeekly},
+		{name: "7d bounded", labels: []string{"gemini_7d_limit"}, want: QuotaWindowWeekly},
+		{name: "five hour remaining", labels: []string{"Five Hour Limit Remaining"}, want: QuotaWindowFiveHour},
+		{name: "five hour short", labels: []string{"5-Hour Quota"}, want: QuotaWindowFiveHour},
+		{name: "5h limit", labels: []string{"5h limit"}, want: QuotaWindowFiveHour},
+		{name: "5h bounded underscore", labels: []string{"claude_5h"}, want: QuotaWindowFiveHour},
+		{name: "daily unknown", labels: []string{"Daily"}, want: QuotaWindowAll},
+		{name: "no false positive m5h2", labels: []string{"model-m5h2"}, want: QuotaWindowAll},
+		{name: "no false positive m7d1", labels: []string{"model-m7d1"}, want: QuotaWindowAll},
+	}
+	for _, tc := range cases {
+		if got := InferQuotaWindow(tc.labels...); got != tc.want {
+			t.Fatalf("%s: InferQuotaWindow(%v) = %q, want %q", tc.name, tc.labels, got, tc.want)
+		}
+	}
+}
+
+func TestPoolQuotaState_WindowIsolationAndResetTime(t *testing.T) {
+	mgr := NewManager()
+	mgr.Init(t.TempDir())
+	t.Cleanup(func() { time.Sleep(150 * time.Millisecond) })
+	mgr.SetActiveChannel("antigravity")
+	mgr.SetPoolMode(true)
+
+	now := time.Now().UTC()
+	gemWeeklyReset := now.Add(6 * time.Minute).Format(time.RFC3339)
+	gem5hReset := now.Add(2*time.Hour + 13*time.Minute).Format(time.RFC3339)
+	claudeWeeklyReset := now.Add(93 * time.Hour).Format(time.RFC3339)
+	claude5hReset := now.Add(4*time.Hour + 20*time.Minute).Format(time.RFC3339)
+	secondGemWeeklyReset := now.Add(2 * time.Minute).Format(time.RFC3339)
+	pastReset := now.Add(-10 * time.Minute).Format(time.RFC3339)
+
+	mgr.AddAccount(&Account{ID: "solo", Email: "solo@gmail.com", Provider: "antigravity", AccessToken: "ya29.solo", Enabled: true})
+	mgr.UpdateAccountCooldownFromQuota("solo", []QuotaBucket{
+		{Group: "Gemini Models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.5481, RemainPercent: 55, ResetTime: gemWeeklyReset},
+		{Group: "Gemini Models", ModelID: "Five Hour Limit Remaining", RemainingFraction: 0.2726, RemainPercent: 27, ResetTime: gem5hReset},
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.50, RemainPercent: 50, ResetTime: claudeWeeklyReset},
+		{Group: "Claude and GPT models", ModelID: "Five Hour Limit Remaining", RemainingFraction: 1.0, RemainPercent: 100, ResetTime: claude5hReset},
+	})
+
+	// 1. 族级 GetPoolQuotaState 保持原有最小值语义（供 fetchAvailableModels 门控使用）
+	if st := mgr.GetPoolQuotaState("antigravity", "gemini-3.5-flash"); !st.HasHealthy || math.Abs(st.RemainingFraction-0.2726) > 1e-6 || st.ResetTime != "" {
+		t.Fatalf("expected family gemini min=0.2726 without resetTime, got %+v", st)
+	}
+	if st := mgr.GetPoolQuotaState("antigravity", "claude-opus-4-5"); !st.HasHealthy || math.Abs(st.RemainingFraction-0.50) > 1e-6 {
+		t.Fatalf("expected family claude min=0.50, got %+v", st)
+	}
+
+	// 2. 单启用账号窗口级独立比例与精确 resetTime
+	gw := mgr.GetPoolQuotaWindowState("antigravity", "gemini-3.5-flash", QuotaWindowWeekly)
+	g5 := mgr.GetPoolQuotaWindowState("antigravity", "gemini-3.5-flash", QuotaWindowFiveHour)
+	cw := mgr.GetPoolQuotaWindowState("antigravity", "claude-opus-4-5", QuotaWindowWeekly)
+	c5 := mgr.GetPoolQuotaWindowState("antigravity", "claude-opus-4-5", QuotaWindowFiveHour)
+
+	if !gw.HasHealthy || math.Abs(gw.RemainingFraction-0.5481) > 1e-6 || gw.ResetTime != gemWeeklyReset {
+		t.Fatalf("unexpected gemini weekly state: %+v", gw)
+	}
+	if !g5.HasHealthy || math.Abs(g5.RemainingFraction-0.2726) > 1e-6 || g5.ResetTime != gem5hReset {
+		t.Fatalf("unexpected gemini 5h state: %+v", g5)
+	}
+	if !cw.HasHealthy || math.Abs(cw.RemainingFraction-0.50) > 1e-6 || cw.ResetTime != claudeWeeklyReset {
+		t.Fatalf("unexpected claude weekly state: %+v", cw)
+	}
+	if !c5.HasHealthy || math.Abs(c5.RemainingFraction-1.0) > 1e-6 || c5.ResetTime != claude5hReset {
+		t.Fatalf("unexpected claude 5h state: %+v", c5)
+	}
+
+	// 3. 未知窗口回退至族级最小聚合
+	if fallback := mgr.GetPoolQuotaWindowState("antigravity", "gemini-3.5-flash", QuotaWindowAll); math.Abs(fallback.RemainingFraction-0.2726) > 1e-6 {
+		t.Fatalf("expected QuotaWindowAll fallback to 0.2726, got %+v", fallback)
+	}
+
+	// 4. 多启用账号按窗口聚合与最早未来 resetTime 选取（忽略过期 resetTime）
+	mgr.AddAccount(&Account{ID: "peer", Email: "peer@gmail.com", Provider: "antigravity", AccessToken: "ya29.peer", Enabled: true})
+	mgr.UpdateAccountCooldownFromQuota("peer", []QuotaBucket{
+		{Group: "Gemini Models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.30, RemainPercent: 30, ResetTime: secondGemWeeklyReset},
+		{Group: "Gemini Models", ModelID: "Five Hour Limit Remaining", RemainingFraction: 0.40, RemainPercent: 40, ResetTime: pastReset},
+	})
+	gwMulti := mgr.GetPoolQuotaWindowState("antigravity", "gemini-3.5-flash", QuotaWindowWeekly)
+	g5Multi := mgr.GetPoolQuotaWindowState("antigravity", "gemini-3.5-flash", QuotaWindowFiveHour)
+	if !gwMulti.HasHealthy || math.Abs(gwMulti.RemainingFraction-0.8481) > 1e-6 || gwMulti.ResetTime != secondGemWeeklyReset {
+		t.Fatalf("unexpected multi gemini weekly state: %+v (want frac=0.8481 reset=%s)", gwMulti, secondGemWeeklyReset)
+	}
+	if !g5Multi.HasHealthy || math.Abs(g5Multi.RemainingFraction-0.6726) > 1e-6 || g5Multi.ResetTime != gem5hReset {
+		t.Fatalf("unexpected multi gemini 5h state: %+v (want frac=0.6726 reset=%s)", g5Multi, gem5hReset)
+	}
+
+	// 5. 运行时长冷却必须压制陈旧窗口快照（不虚报可用），同时保留真实窗口 resetTime
+	mgr.RemoveAccount("peer")
+	mgr.SetAccountCooldown("solo", now.Add(15*time.Minute).UnixNano()/1e6, "claude-opus-4-5")
+	cwCool := mgr.GetPoolQuotaWindowState("antigravity", "claude-opus-4-5", QuotaWindowWeekly)
+	c5Cool := mgr.GetPoolQuotaWindowState("antigravity", "claude-opus-4-5", QuotaWindowFiveHour)
+	if cwCool.HasHealthy || !cwCool.LongTermExhausted || cwCool.RemainingFraction != 0 || cwCool.ResetTime != claudeWeeklyReset {
+		t.Fatalf("expected long cooldown claude weekly exhausted with preserved resetTime, got %+v", cwCool)
+	}
+	if c5Cool.HasHealthy || !c5Cool.LongTermExhausted || c5Cool.RemainingFraction != 0 || c5Cool.ResetTime != claude5hReset {
+		t.Fatalf("expected long cooldown claude 5h exhausted with preserved resetTime, got %+v", c5Cool)
+	}
+
+	// 6. 账号仅存在族级快照而无窗口快照时，窗口查询回退至族级比例
+	mgr.AddAccount(&Account{ID: "legacy", Email: "legacy@gmail.com", Provider: "antigravity", AccessToken: "ya29.legacy", Enabled: true})
+	mgr.UpdateAccountCooldownFromQuota("legacy", []QuotaBucket{
+		{Group: "Gemini 4 Argon", ModelID: "Custom Limit", RemainingFraction: 0.35, RemainPercent: 35},
+	})
+	argonFallback := mgr.GetPoolQuotaWindowState("antigravity", "gemini-4-argon-medium", QuotaWindowWeekly)
+	if !argonFallback.HasHealthy || math.Abs(argonFallback.RemainingFraction-0.35) > 1e-6 {
+		t.Fatalf("expected window lookup without window snapshot to fall back to family 0.35, got %+v", argonFallback)
 	}
 }
