@@ -134,6 +134,19 @@ export function initOtherAccountModalEvents(): void {
     if (btnOtherModalSave) btnOtherModalSave.addEventListener('click', submitOtherAccount);
     if (btnOtherFetchModels) btnOtherFetchModels.addEventListener('click', fetchOtherModels);
     if (groupSelectOther) groupSelectOther.addEventListener('change', onOtherGroupSelectChange);
+    const chkClearApiKey = document.getElementById('chkOtherClearApiKey') as HTMLInputElement | null;
+    if (chkClearApiKey) {
+        chkClearApiKey.addEventListener('change', () => {
+            const inputApiKey = document.getElementById('inputOtherApiKey') as HTMLInputElement | null;
+            if (!inputApiKey) return;
+            if (chkClearApiKey.checked) {
+                inputApiKey.value = '';
+                inputApiKey.disabled = true;
+            } else {
+                inputApiKey.disabled = false;
+            }
+        });
+    }
 }
 
 // writeOtherModalError:setRevealKeyWarning 单例 handler 被注入时,controller 需要把取明文失败提示
@@ -155,9 +168,9 @@ export function openOtherAccountModal() {
     otherRevealAccountId.value = null;
 
     // 标题与保存按钮文案复位为添加态
+    const dict = i18n[state.currentLanguage] || i18n.zh;
     const titleEl = otherAccountModal.querySelector('[data-i18n="otherAddModalTitle"]') as HTMLElement | null;
     if (titleEl) {
-        const dict = i18n[state.currentLanguage] || i18n.zh;
         titleEl.textContent = dict.otherAddModalTitle || '添加 Other 自定义号池账号';
     }
     if (btnOtherModalSave) btnOtherModalSave.textContent = '添加账号';
@@ -166,6 +179,8 @@ export function openOtherAccountModal() {
     const inputGroupName = document.getElementById('inputOtherGroupName') as HTMLInputElement | null;
     const inputBaseUrl = document.getElementById('inputOtherBaseUrl') as HTMLInputElement | null;
     const inputApiKey = document.getElementById('inputOtherApiKey') as HTMLInputElement | null;
+    const clearApiKeyWrap = document.getElementById('otherClearApiKeyWrap') as HTMLElement | null;
+    const chkClearApiKey = document.getElementById('chkOtherClearApiKey') as HTMLInputElement | null;
     const inputLabel = document.getElementById('inputOtherLabel') as HTMLInputElement | null;
     const chkFmtOpenai = document.getElementById('chkOtherFmtOpenai') as HTMLInputElement | null;
     const chkFmtAnthropic = document.getElementById('chkOtherFmtAnthropic') as HTMLInputElement | null;
@@ -173,7 +188,13 @@ export function openOtherAccountModal() {
     if (inputGroupId) inputGroupId.value = '';
     if (inputGroupName) inputGroupName.value = '';
     if (inputBaseUrl) inputBaseUrl.value = '';
-    if (inputApiKey) inputApiKey.value = '';
+    if (inputApiKey) {
+        inputApiKey.value = '';
+        inputApiKey.disabled = false;
+        inputApiKey.placeholder = dict.otherFieldApiKeyPlaceholder || 'sk-... (本地部署可留空)';
+    }
+    if (chkClearApiKey) chkClearApiKey.checked = false;
+    if (clearApiKeyWrap) clearApiKeyWrap.classList.add('hidden');
     if (inputLabel) inputLabel.value = '';
     otherDefaultModel.value = '';
     otherModelOptions.value = [];
@@ -222,17 +243,31 @@ export function openEditOtherAccount(acc: any) {
     const inputGroupName = document.getElementById('inputOtherGroupName') as HTMLInputElement | null;
     const inputBaseUrl = document.getElementById('inputOtherBaseUrl') as HTMLInputElement | null;
     const inputApiKey = document.getElementById('inputOtherApiKey') as HTMLInputElement | null;
+    const clearApiKeyWrap = document.getElementById('otherClearApiKeyWrap') as HTMLElement | null;
+    const chkClearApiKey = document.getElementById('chkOtherClearApiKey') as HTMLInputElement | null;
     const inputLabel = document.getElementById('inputOtherLabel') as HTMLInputElement | null;
     const chkFmtOpenai = document.getElementById('chkOtherFmtOpenai') as HTMLInputElement | null;
     const chkFmtAnthropic = document.getElementById('chkOtherFmtAnthropic') as HTMLInputElement | null;
 
+    const dict = i18n[state.currentLanguage] || i18n.zh;
     if (inputGroupId) inputGroupId.value = latestAcc.groupId || '';
     if (inputGroupName) inputGroupName.value = latestAcc.groupName || '';
     if (inputBaseUrl) inputBaseUrl.value = latestAcc.baseUrl || '';
-    // 编辑态不预填明文 Key:留空表示保持不变;用脱敏掩码当 placeholder 提示已配置 Key。
+    if (chkClearApiKey) chkClearApiKey.checked = false;
+    // 编辑态不预填明文 Key:有已配置 Key 时展示清空选项并留空保持不变;无 Key 时隐藏清空选项并提示可留空。
     if (inputApiKey) {
         inputApiKey.value = '';
-        inputApiKey.placeholder = latestAcc.maskedKey || 'sk-... (留空保持不变)';
+        inputApiKey.disabled = false;
+        inputApiKey.placeholder = latestAcc.maskedKey
+            ? latestAcc.maskedKey
+            : (dict.otherFieldApiKeyEditNoKeyPlaceholder || '可留空（本地部署无需填写）');
+    }
+    if (clearApiKeyWrap) {
+        if (latestAcc.maskedKey) {
+            clearApiKeyWrap.classList.remove('hidden');
+        } else {
+            clearApiKeyWrap.classList.add('hidden');
+        }
     }
     if (inputLabel) inputLabel.value = latestAcc.email || '';
     otherDefaultModel.value = latestAcc.defaultModel || '';
@@ -270,6 +305,7 @@ async function submitOtherAccount() {
     const inputBaseUrl = document.getElementById('inputOtherBaseUrl') as HTMLInputElement | null;
     const inputApiKey = document.getElementById('inputOtherApiKey') as HTMLInputElement | null;
     const inputLabel = document.getElementById('inputOtherLabel') as HTMLInputElement | null;
+    const chkClearApiKey = document.getElementById('chkOtherClearApiKey') as HTMLInputElement | null;
     const chkFmtOpenai = document.getElementById('chkOtherFmtOpenai') as HTMLInputElement | null;
     const chkFmtAnthropic = document.getElementById('chkOtherFmtAnthropic') as HTMLInputElement | null;
 
@@ -277,18 +313,12 @@ async function submitOtherAccount() {
 
     const groupId = inputGroupId.value.trim();
     const baseUrl = inputBaseUrl.value.trim();
-    const apiKey = inputApiKey.value.trim();
+    const clearApiKey = Boolean(otherEditId && chkClearApiKey?.checked);
+    const apiKey = clearApiKey ? '' : inputApiKey.value.trim();
 
     if (!groupId) {
         if (otherModalError) {
             otherModalError.textContent = '请填写组 ID';
-            otherModalError.classList.remove('hidden');
-        }
-        return;
-    }
-    if (!apiKey && !otherEditId) {
-        if (otherModalError) {
-            otherModalError.textContent = '请输入 API Key';
             otherModalError.classList.remove('hidden');
         }
         return;
@@ -322,8 +352,11 @@ async function submitOtherAccount() {
             defaultModel: otherDefaultModel.value.trim()
         };
         if (otherEditId) {
-            // 编辑态:以 accountId 定位既有账号;apiKey 留空保持不变。
+            // 编辑态:以 accountId 定位既有账号;apiKey 留空且未勾选清空时保持不变,勾选清空则传 clearApiKey: true。
             payloadObj.accountId = otherEditId;
+            if (clearApiKey) {
+                payloadObj.clearApiKey = true;
+            }
             res = await ipcRenderer.invoke('other:update', JSON.stringify(payloadObj));
         } else {
             // 采用单对象 JSON 入参形态(后端 parseOtherInputFromArgs 优先按 JSON 解析)。

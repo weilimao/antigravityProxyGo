@@ -43,14 +43,18 @@
     </div>
 
     <div class="flex flex-col gap-1.5">
-      <label class="text-[12px] font-medium text-on-surface dark:text-white" data-i18n="nvidiaFieldApiKey">API Key</label>
+      <label class="text-[12px] font-medium text-on-surface dark:text-white" data-i18n="otherFieldApiKey">API Key (可选)</label>
       <PasswordInput
         inputId="inputOtherApiKey"
-        placeholder="sk-..."
-        dataI18nPlaceholder="nvidiaFieldApiKeyPlaceholder"
+        placeholder="sk-... (本地部署可留空)"
+        dataI18nPlaceholder="otherFieldApiKeyPlaceholder"
         revealProvider="other"
         inputClass="w-full px-3 py-2 pr-10 bg-white dark:bg-[#151b2b] border border-outline-variant/40 rounded-lg text-[13px] text-on-surface dark:text-white focus:outline-none focus:border-primary transition-all"
       />
+      <label id="otherClearApiKeyWrap" class="hidden flex items-center gap-1.5 text-[11px] text-outline cursor-pointer select-none">
+        <input type="checkbox" id="chkOtherClearApiKey" class="w-3.5 h-3.5 rounded border-outline-variant/40 text-primary focus:ring-primary cursor-pointer" />
+        <span data-i18n="otherFieldClearApiKey">清空已保存的 API Key（用于免密本地上游）</span>
+      </label>
     </div>
 
     <div class="flex flex-col gap-1.5">

@@ -326,6 +326,34 @@ func TestFetchModels_NetworkErrFailFast(t *testing.T) {
 	}
 }
 
+func TestFetchModels_OmitsAuthorizationWhenKeyEmptyOrWhitespace(t *testing.T) {
+	var authHeaders []string
+	srv := newServer(t, func(w http.ResponseWriter, r *http.Request) {
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"qwen3.5-4b"}]}`))
+	})
+	defer srv.Close()
+
+	for _, key := range []string{"", "   "} {
+		models, err := FetchModels(srv.URL+"/v1", key)
+		if err != nil {
+			t.Fatalf("FetchModels(key=%q) failed: %v", key, err)
+		}
+		if len(models) != 1 || models[0] != "qwen3.5-4b" {
+			t.Fatalf("unexpected models %v", models)
+		}
+	}
+	if len(authHeaders) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(authHeaders))
+	}
+	for i, h := range authHeaders {
+		if h != "" {
+			t.Fatalf("request %d expected empty Authorization header, got %q", i, h)
+		}
+	}
+}
+
 // --- 测试辅助 ---
 
 func newServer(t *testing.T, h http.HandlerFunc) *httptest.Server {

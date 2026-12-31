@@ -48,6 +48,18 @@ func TestValidateOtherAccountInput_OK(t *testing.T) {
 	if err := ValidateOtherAccountInput(in4); err != nil {
 		t.Fatalf("expected nil error for http baseURL, got: %v", err)
 	}
+	// APIKey 允许留空或纯空白(本地免鉴权大模型服务无需 API Key)。
+	in5 := validOtherInput()
+	in5.BaseURL = "http://127.0.0.1:18080/v1"
+	in5.APIKey = ""
+	if err := ValidateOtherAccountInput(in5); err != nil {
+		t.Fatalf("expected nil error for empty apiKey, got: %v", err)
+	}
+	in6 := in5
+	in6.APIKey = "   "
+	if err := ValidateOtherAccountInput(in6); err != nil {
+		t.Fatalf("expected nil error for whitespace apiKey, got: %v", err)
+	}
 }
 
 func TestValidateOtherAccountInput_Errors(t *testing.T) {
@@ -64,7 +76,6 @@ func TestValidateOtherAccountInput_Errors(t *testing.T) {
 		{"空 baseURL", func(in OtherAccountInput) OtherAccountInput { in.BaseURL = ""; return in }, "baseUrl 不能为空"},
 		{"非法 scheme baseURL", func(in OtherAccountInput) OtherAccountInput { in.BaseURL = "ftp://api.openai.com/v1"; return in }, "http"},
 		{"非法 baseURL", func(in OtherAccountInput) OtherAccountInput { in.BaseURL = "://missing-scheme"; return in }, "http"},
-		{"空 apiKey", func(in OtherAccountInput) OtherAccountInput { in.APIKey = ""; return in }, "apiKey 不能为空"},
 		{"空 formats", func(in OtherAccountInput) OtherAccountInput { in.Formats = nil; return in }, "formats 至少勾选"},
 		{"非法 format", func(in OtherAccountInput) OtherAccountInput { in.Formats = []string{"gemini"}; return in }, "仅支持 openai/anthropic"},
 	}
@@ -413,5 +424,141 @@ func TestUpdateOtherAccount_GroupNameSyncAcrossGroup(t *testing.T) {
 	groupsAfter := m.GetOtherGroups()
 	if len(groupsAfter) != 1 || groupsAfter[0].GroupName != "OpenRouter-VIP" {
 		t.Errorf("GetOtherGroups after update: want 'OpenRouter-VIP', got: %+v", groupsAfter)
+	}
+}
+
+func TestNewOtherAccount_EmptyAPIKeyLabelFallback(t *testing.T) {
+	// 无 APIKey 且有 DefaultModel → "{GroupName}-{DefaultModel}", 无尾随 '-'
+	accWithModel := NewOtherAccount(OtherAccountInput{
+		GroupID:      "myai",
+		GroupName:    "我的电脑",
+		BaseURL:      "http://127.0.0.1:18080/v1",
+		APIKey:       "",
+		DefaultModel: "qwen3.5-4b",
+		Formats:      []string{"openai"},
+	})
+	if accWithModel.Email != "我的电脑-qwen3.5-4b" {
+		t.Fatalf("want label '我的电脑-qwen3.5-4b', got %q", accWithModel.Email)
+	}
+	if accWithModel.GetAccessToken() != "" {
+		t.Fatalf("want empty AccessToken, got %q", accWithModel.GetAccessToken())
+	}
+
+	// 无 APIKey 且无 DefaultModel → "{GroupName}-{host}", 无尾随 '-'
+	accNoModel := NewOtherAccount(OtherAccountInput{
+		GroupID:   "myai",
+		GroupName: "我的电脑",
+		BaseURL:   "http://127.0.0.1:18080/v1",
+		APIKey:    "",
+		Formats:   []string{"openai"},
+	})
+	if accNoModel.Email != "我的电脑-127.0.0.1:18080" {
+		t.Fatalf("want label '我的电脑-127.0.0.1:18080', got %q", accNoModel.Email)
+	}
+}
+
+func TestManager_AddOtherAccount_EmptyAPIKeyDedupAndAvailability(t *testing.T) {
+	m := NewManager()
+	in := OtherAccountInput{
+		GroupID:      "myai",
+		GroupName:    "我的电脑",
+		BaseURL:      "http://127.0.0.1:18080/v1",
+		APIKey:       "",
+		DefaultModel: "qwen3.5-4b",
+		Formats:      []string{"openai"},
+	}
+
+	id1, err := m.AddOtherAccount(in)
+	if err != nil || id1 == "" {
+		t.Fatalf("first add empty key failed: %v", err)
+	}
+	// 同组 + 空 Key + 同 BaseURL + 同 DefaultModel → 拒绝重复
+	if _, err := m.AddOtherAccount(in); err == nil || !strings.Contains(err.Error(), "无 Key 账号") {
+		t.Fatalf("expected duplicate empty-key rejection, got: %v", err)
+	}
+
+	// 同组 + 空 Key + 不同 BaseURL → 允许并存
+	inDiffURL := in
+	inDiffURL.BaseURL = "http://127.0.0.1:18081/v1"
+	inDiffURL.DefaultModel = ""
+	if _, err := m.AddOtherAccount(inDiffURL); err != nil {
+		t.Fatalf("add empty key with different baseURL failed: %v", err)
+	}
+
+	// 同组 + 空 Key + 同 BaseURL + 不同 DefaultModel → 允许并存
+	inDiffModel := in
+	inDiffModel.DefaultModel = "llama-3.2"
+	if _, err := m.AddOtherAccount(inDiffModel); err != nil {
+		t.Fatalf("add empty key with different defaultModel failed: %v", err)
+	}
+
+	if got := m.GetEnabledOtherAccounts("myai"); len(got) != 3 {
+		t.Fatalf("GetEnabledOtherAccounts len=%d, want 3", len(got))
+	}
+	if got := m.GetAvailableAccountsForChannelAndGroup("other", "myai", "other/myai/qwen3.5-4b"); len(got) != 3 {
+		t.Fatalf("GetAvailableAccountsForChannelAndGroup len=%d, want 3", len(got))
+	}
+	acc1 := m.GetAccountByID(id1)
+	if !IsOtherAvailable(acc1) {
+		t.Fatalf("expected IsOtherAvailable(empty-key other acc) == true")
+	}
+}
+
+func TestUpdateOtherAccount_KeepAndClearAPIKey(t *testing.T) {
+	m := NewManager()
+	id, err := m.AddOtherAccount(OtherAccountInput{
+		GroupID:      "myai",
+		GroupName:    "我的电脑",
+		BaseURL:      "http://127.0.0.1:18080/v1",
+		APIKey:       "123",
+		DefaultModel: "qwen3.5-4b",
+		Formats:      []string{"openai"},
+	})
+	if err != nil {
+		t.Fatalf("AddOtherAccount failed: %v", err)
+	}
+
+	// ClearAPIKey=false 且 APIKey="" → 保持原 Key 不变
+	_, err = m.UpdateOtherAccount(id, OtherAccountInput{
+		GroupID:      "myai",
+		GroupName:    "我的电脑",
+		BaseURL:      "http://127.0.0.1:18080/v1",
+		APIKey:       "",
+		ClearAPIKey:  false,
+		DefaultModel: "qwen3.5-4b",
+		Formats:      []string{"openai"},
+	})
+	if err != nil {
+		t.Fatalf("update keep key failed: %v", err)
+	}
+	if got := m.GetAccountByID(id).GetAccessToken(); got != "123" {
+		t.Fatalf("expected key preserved as '123', got %q", got)
+	}
+
+	// ClearAPIKey=true → 清空既有 Key 且账号仍保持可用
+	_, err = m.UpdateOtherAccount(id, OtherAccountInput{
+		GroupID:      "myai",
+		GroupName:    "我的电脑",
+		BaseURL:      "http://127.0.0.1:18080/v1",
+		APIKey:       "",
+		ClearAPIKey:  true,
+		DefaultModel: "qwen3.5-4b",
+		Formats:      []string{"openai"},
+	})
+	if err != nil {
+		t.Fatalf("update clear key failed: %v", err)
+	}
+	acc := m.GetAccountByID(id)
+	if got := acc.GetAccessToken(); got != "" {
+		t.Fatalf("expected key cleared to empty, got %q", got)
+	}
+	if acc.Email != "我的电脑-qwen3.5-4b" {
+		t.Fatalf("expected regenerated label without key tail, got %q", acc.Email)
+	}
+	if !IsOtherAvailable(acc) {
+		t.Fatalf("expected cleared-key other account to remain available")
+	}
+	if got := m.GetAvailableAccountsForChannelAndGroup("other", "myai", "other/myai/qwen3.5-4b"); len(got) != 1 {
+		t.Fatalf("expected 1 available account after clearing key, got %d", len(got))
 	}
 }

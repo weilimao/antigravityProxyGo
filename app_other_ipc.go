@@ -19,7 +19,7 @@ import (
 func parseOtherInputFromArgs(args []interface{}) (account.OtherAccountInput, error) {
 	var in account.OtherAccountInput
 	if len(args) == 0 {
-		return in, errOtherArgs("参数不足:至少需要 groupId/baseUrl/apiKey")
+		return in, errOtherArgs("参数不足:至少需要 groupId/baseUrl")
 	}
 	// 形态 1:第 0 参是 JSON 对象字符串(以 '{' 开头)。
 	if s, ok := args[0].(string); ok && strings.HasPrefix(strings.TrimSpace(s), "{") {

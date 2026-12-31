@@ -406,7 +406,8 @@ func (m *Manager) GetAvailableAccountsForChannelAndGroup(channel, groupID string
 		if gid != "" && strings.TrimSpace(a.GroupID) != gid {
 			continue
 		}
-		if a.AccessToken == "" && a.RefreshToken == "" {
+		// Other 号池支持本地免鉴权大模型(API Key 可为空),其余号池仍要求至少具备 AccessToken 或 RefreshToken。
+		if accountChannel != "other" && a.AccessToken == "" && a.RefreshToken == "" {
 			continue
 		}
 

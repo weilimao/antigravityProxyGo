@@ -104,7 +104,7 @@ func (a *App) handleAccountIPCOther(channel string, args []interface{}) (string,
 
 	case "other:update":
 		// args: [jsonInputString] —— 单对象 JSON 中以 accountId 定位账号,其余字段为可编辑项。
-		// 与 other:add 的 JSON 形态一致,额外支持 accountId;APIKey 留空表示保持不变。
+		// 与 other:add 的 JSON 形态一致,额外支持 accountId 与 clearApiKey;APIKey 留空且未勾选 clearApiKey 时保持不变。
 		if len(args) < 1 {
 			data, _ := marshalResponse(map[string]interface{}{"success": false, "error": "参数不足:至少需要 accountId 与账号字段"})
 			return data, true, nil
@@ -120,6 +120,7 @@ func (a *App) handleAccountIPCOther(channel string, args []interface{}) (string,
 			GroupName    string   `json:"groupName"`
 			BaseURL      string   `json:"baseUrl"`
 			APIKey       string   `json:"apiKey"`
+			ClearAPIKey  bool     `json:"clearApiKey"`
 			Formats      []string `json:"formats"`
 			Label        string   `json:"label"`
 			DefaultModel string   `json:"defaultModel"`
@@ -137,6 +138,7 @@ func (a *App) handleAccountIPCOther(channel string, args []interface{}) (string,
 			GroupName:    upObj.GroupName,
 			BaseURL:      upObj.BaseURL,
 			APIKey:       upObj.APIKey,
+			ClearAPIKey:  upObj.ClearAPIKey,
 			Formats:      upObj.Formats,
 			Label:        upObj.Label,
 			DefaultModel: upObj.DefaultModel,

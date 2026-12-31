@@ -104,8 +104,8 @@ func fetchOneEndpoint(client *http.Client, endpoint, apiKey string) ([]string, e
 	if err != nil {
 		return nil, fmt.Errorf("创建模型获取请求失败: %v", err)
 	}
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+	if tok := strings.TrimSpace(apiKey); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	req.Header.Set("Accept", "application/json")
 

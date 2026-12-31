@@ -355,7 +355,9 @@ func (pf *passthroughForward) run(
 				break
 			}
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer "+acc.GetAccessToken())
+			if tok := strings.TrimSpace(acc.GetAccessToken()); tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			}
 			// 账号专属出口伪装 IP:经 Worker 代理出口时通过 X-Egress-IP 头透传(与 NVIDIA 链路口径一致)。
 			if strings.TrimSpace(acc.EgressIP) != "" {
 				req.Header.Set("X-Egress-IP", strings.TrimSpace(acc.EgressIP))

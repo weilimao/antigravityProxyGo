@@ -29,10 +29,11 @@ const (
 type OtherAccountInput struct {
 	GroupID      string   // 组标识,如 "openai";前端校验仅小写字母数字下划线/连字符
 	GroupName    string   // 组显示名,如 "OpenAI 上游组";留空则回退 GroupID
-	BaseURL      string   // 组上游 URL(必须 https,同组共享)
-	APIKey       string   // 该账号的 Key(组内多账号各填一个)
+	BaseURL      string   // 组上游 URL(http/https,同组共享)
+	APIKey       string   // 该账号的 Key(可选;本地部署免鉴权大模型可留空)
+	ClearAPIKey  bool     // 仅编辑态生效:true 时显式清空已保存的 APIKey
 	Formats      []string // 该组原生协议,子集 ["openai","anthropic"],至少一项
-	Label        string   // 可选展示名,留空回退"{GroupName}-{前6位Key}"
+	Label        string   // 可选展示名,留空按组名/默认模型/Key前6位或Host自动生成
 	DefaultModel string   // 可选默认模型(供档位透传兜底,首期不强制)
 }
 
@@ -66,14 +67,14 @@ var reserveOtherGroupIDs = map[string]bool{
 	"grok": true, // Grok(x.ai) 是独立一级号池,禁止用作 Other 组名,避免路由歧义
 }
 
-// ValidateOtherAccountInput 校验 Other 账号录入参数(新增表单,key 必填)。
+// ValidateOtherAccountInput 校验 Other 账号录入参数(允许 APIKey 留空以支持本地免鉴权大模型)。
 func ValidateOtherAccountInput(in OtherAccountInput) error {
-	return validateOtherFields(in, true)
+	return validateOtherFields(in, false)
 }
 
 // validateOtherFields 校验 Other 账号字段。requireKey 为 false 时允许 APIKey 留空
-// (编辑态留空表示保持原 Key 不变)。
-// 安全红线:GroupID 规范化后仅小写字母/数字/下划线/连字符且非保留值;BaseURL 必须 https;Formats 至少一项且仅 openai/anthropic。
+// (Other 号池新增与编辑态均允许留空;编辑态是否清空既有 Key 由 ClearAPIKey 控制)。
+// 安全红线:GroupID 规范化后仅小写字母/数字/下划线/连字符且非保留值;BaseURL 必须 http/https;Formats 至少一项且仅 openai/anthropic。
 func validateOtherFields(in OtherAccountInput, requireKey bool) error {
 	in.GroupID = strings.ToLower(strings.TrimSpace(in.GroupID))
 	if in.GroupID == "" {
@@ -130,6 +131,30 @@ func normalizeOtherFormats(formats []string) []string {
 	return out
 }
 
+// buildOtherAccountDefaultLabel 生成 Other 账号留空展示名时的默认显示名。
+// 有 APIKey 时保持既有 "{GroupName}-{defaultModel?}-{Key前6位}" 格式;
+// 无 APIKey 时避免出现尾随连字符,优先使用 "{GroupName}-{defaultModel}",其次 "{GroupName}-{host}",再其次 "{GroupName}"。
+func buildOtherAccountDefaultLabel(groupName, defaultModel, apiKey, baseURL string) string {
+	trimmedKey := strings.TrimSpace(apiKey)
+	if trimmedKey != "" {
+		keyTail := trimmedKey
+		if len(keyTail) > 6 {
+			keyTail = keyTail[:6]
+		}
+		if defaultModel != "" {
+			return groupName + "-" + defaultModel + "-" + keyTail
+		}
+		return groupName + "-" + keyTail
+	}
+	if defaultModel != "" {
+		return groupName + "-" + defaultModel
+	}
+	if u, err := url.Parse(strings.TrimSpace(baseURL)); err == nil && u.Host != "" {
+		return groupName + "-" + u.Host
+	}
+	return groupName
+}
+
 // NewOtherAccount 根据 input 构造一个未入库的 Other Account。
 // 不会触碰 Manager 全局锁,调用方负责 AddAccount 落库。
 func NewOtherAccount(in OtherAccountInput) *Account {
@@ -141,17 +166,9 @@ func NewOtherAccount(in OtherAccountInput) *Account {
 	baseURL := strings.TrimSpace(strings.TrimRight(in.BaseURL, "/"))
 	label := strings.TrimSpace(in.Label)
 	defaultModel := strings.TrimSpace(in.DefaultModel)
+	trimmedKey := strings.TrimSpace(in.APIKey)
 	if label == "" {
-		// 用 {GroupName}-{Key前6位} 作展示名,便于组内多账号辨认
-		keyTail := strings.TrimSpace(in.APIKey)
-		if len(keyTail) > 6 {
-			keyTail = keyTail[:6]
-		}
-		if defaultModel != "" {
-			label = groupName + "-" + defaultModel + "-" + keyTail
-		} else {
-			label = groupName + "-" + keyTail
-		}
+		label = buildOtherAccountDefaultLabel(groupName, defaultModel, trimmedKey, baseURL)
 	}
 	return &Account{
 		Email:        label,
@@ -160,7 +177,7 @@ func NewOtherAccount(in OtherAccountInput) *Account {
 		GroupID:      groupID,
 		GroupName:    groupName,
 		Formats:      normalizeOtherFormats(in.Formats),
-		AccessToken:  strings.TrimSpace(in.APIKey), // 复用 AccessToken 存 API Key,与 NVIDIA 同源
+		AccessToken:  trimmedKey, // 复用 AccessToken 存 API Key,与 NVIDIA 同源;本地免鉴权上游允许为空
 		BaseURL:      baseURL,
 		DefaultModel: defaultModel,
 		Enabled:      true,
@@ -170,19 +187,34 @@ func NewOtherAccount(in OtherAccountInput) *Account {
 }
 
 // AddOtherAccount 校验 + 构造 + 入库,返回新账号 ID 与 error。
-// 组不存在时隐式建组(无独立「建组」动作,首个账号即建组);组内多账号按 (GroupID+APIKey) 去重。
+// 组不存在时隐式建组(无独立「建组」动作,首个账号即建组);
+// 非空 Key 按 (GroupID+APIKey) 去重;空 Key 按 (GroupID+BaseURL+DefaultModel) 去重,避免不同本地端点误撞。
 func (m *Manager) AddOtherAccount(in OtherAccountInput) (string, error) {
 	if err := ValidateOtherAccountInput(in); err != nil {
 		return "", err
 	}
 	acc := NewOtherAccount(in)
-	// 组内同 Key 去重:同 GroupID 下已存在相同 APIKey 的账号则拒绝,避免组内重复轮询同一 Key。
+	accKey := strings.TrimSpace(acc.GetAccessToken())
+	accBaseURL := strings.TrimRight(strings.TrimSpace(acc.BaseURL), "/")
+	accDefaultModel := strings.TrimSpace(acc.DefaultModel)
 	m.RLock()
 	for _, a := range m.accounts {
-		if a != nil && a.Provider == otherProvider && a.GroupID == acc.GroupID &&
-			strings.TrimSpace(a.GetAccessToken()) == strings.TrimSpace(acc.GetAccessToken()) {
+		if a == nil || a.Provider != otherProvider || a.GroupID != acc.GroupID {
+			continue
+		}
+		existingKey := strings.TrimSpace(a.GetAccessToken())
+		if accKey != "" {
+			if existingKey == accKey {
+				m.RUnlock()
+				return "", errors.New("该组下已存在相同 APIKey 的账号")
+			}
+			continue
+		}
+		existingBaseURL := strings.TrimRight(strings.TrimSpace(a.BaseURL), "/")
+		existingDefaultModel := strings.TrimSpace(a.DefaultModel)
+		if existingKey == "" && existingBaseURL == accBaseURL && existingDefaultModel == accDefaultModel {
 			m.RUnlock()
-			return "", errors.New("该组下已存在相同 APIKey 的账号")
+			return "", errors.New("该组下已存在相同 BaseURL 与默认模型的无 Key 账号")
 		}
 	}
 	m.RUnlock()
@@ -230,19 +262,11 @@ func (m *Manager) UpdateOtherAccount(id string, in OtherAccountInput) (*Account,
 	label := strings.TrimSpace(in.Label)
 	defaultModel := strings.TrimSpace(in.DefaultModel)
 	if label == "" {
-		// 展示名留空回退为 {GroupName}-{Key前6位}(与 NewOtherAccount 一致)。
-		keyTail := strings.TrimSpace(in.APIKey)
-		if keyTail == "" {
-			keyTail = target.GetAccessToken()
+		effectiveKey := strings.TrimSpace(in.APIKey)
+		if effectiveKey == "" && !in.ClearAPIKey {
+			effectiveKey = target.GetAccessToken()
 		}
-		if len(keyTail) > 6 {
-			keyTail = keyTail[:6]
-		}
-		if defaultModel != "" {
-			label = groupName + "-" + defaultModel + "-" + keyTail
-		} else {
-			label = groupName + "-" + keyTail
-		}
+		label = buildOtherAccountDefaultLabel(groupName, defaultModel, effectiveKey, baseURL)
 	}
 	target.GroupID = groupID
 	target.GroupName = groupName
@@ -250,8 +274,10 @@ func (m *Manager) UpdateOtherAccount(id string, in OtherAccountInput) (*Account,
 	target.Formats = normalizeOtherFormats(in.Formats)
 	target.DefaultModel = defaultModel
 	target.Email = label
-	// APIKey 留空表示保持不变;否则覆盖 AccessToken(复用 SetAccessToken 走 token 锁)。
-	if strings.TrimSpace(in.APIKey) != "" {
+	// ClearAPIKey 为 true 时显式清空既有 Key;否则 APIKey 留空保持不变,非空则覆盖。
+	if in.ClearAPIKey {
+		target.SetAccessToken("")
+	} else if strings.TrimSpace(in.APIKey) != "" {
 		target.SetAccessToken(strings.TrimSpace(in.APIKey))
 	}
 
@@ -333,7 +359,7 @@ func (m *Manager) GetEnabledOtherAccounts(groupID string) []*Account {
 	var result []*Account
 	for _, acc := range m.accounts {
 		if acc != nil && acc.Provider == otherProvider && strings.TrimSpace(acc.GroupID) == gid &&
-			acc.Enabled && acc.AccessToken != "" && acc.BaseURL != "" {
+			acc.Enabled && strings.TrimSpace(acc.BaseURL) != "" {
 			result = append(result, acc)
 		}
 	}
@@ -341,9 +367,9 @@ func (m *Manager) GetEnabledOtherAccounts(groupID string) []*Account {
 }
 
 // IsOtherAvailable 供负载均衡调用的 Other 账号可用谓词。
-// 与 isPassthroughAccountUnavailable 的判定口径一致:Provider 匹配、启用、有 AccessToken 且配了 BaseURL。
+// Other 号池支持本地免鉴权大模型,允许 AccessToken 为空;仅要求 Provider 匹配、启用且配了 BaseURL。
 func IsOtherAvailable(a *Account) bool {
-	return a != nil && a.Provider == otherProvider && a.Enabled && a.AccessToken != "" && a.BaseURL != ""
+	return a != nil && a.Provider == otherProvider && a.Enabled && strings.TrimSpace(a.BaseURL) != ""
 }
 
 // ============ 组级 LB 模式 ============

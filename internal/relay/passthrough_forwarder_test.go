@@ -723,3 +723,84 @@ func TestPassthroughForward_Other_CodexSessionHeader_Sticky(t *testing.T) {
 		t.Fatalf("expected codex session 1 to rebind to original account %s, got %s", keysSess1[0], last)
 	}
 }
+
+func TestIsPassthroughAccountUnavailable_EmptyAPIKey(t *testing.T) {
+	otherNoKey := &account.Account{
+		ID:          "myai-1",
+		Provider:    "other",
+		BaseURL:     "http://127.0.0.1:18080/v1",
+		AccessToken: "",
+		Enabled:     true,
+	}
+	if isPassthroughAccountUnavailable(otherNoKey) {
+		t.Fatal("expected other account without API key to be available")
+	}
+	otherNoBaseURL := &account.Account{
+		ID:          "myai-2",
+		Provider:    "other",
+		BaseURL:     "   ",
+		AccessToken: "",
+		Enabled:     true,
+	}
+	if !isPassthroughAccountUnavailable(otherNoBaseURL) {
+		t.Fatal("expected other account without BaseURL to be unavailable")
+	}
+	nonOtherNoKey := &account.Account{
+		ID:          "ds-1",
+		Provider:    "deepseek",
+		BaseURL:     "https://api.deepseek.com/v1",
+		AccessToken: "",
+		Enabled:     true,
+	}
+	if !isPassthroughAccountUnavailable(nonOtherNoKey) {
+		t.Fatal("expected non-other account without API key to remain unavailable")
+	}
+}
+
+func TestPassthroughForward_OtherEmptyAPIKey(t *testing.T) {
+	var gotAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-local","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer upstream.Close()
+
+	mgr := account.NewManager()
+	if _, err := mgr.AddOtherAccount(account.OtherAccountInput{
+		GroupID:      "myai",
+		GroupName:    "我的电脑",
+		BaseURL:      upstream.URL + "/v1",
+		APIKey:       "",
+		DefaultModel: "qwen3.5-4b",
+		Formats:      []string{"openai"},
+	}); err != nil {
+		t.Fatalf("AddOtherAccount empty key failed: %v", err)
+	}
+
+	h := &APICompatHandler{
+		accountMgr: mgr,
+		settingsMgr: &stubPassThroughSettingsModelMapping{mappings: []settings.ModelMappingEntry{{
+			ClientModel:    "other/myai/qwen3.5-4b",
+			TargetModel:    "qwen3.5-4b",
+			TargetProvider: "other",
+			TargetGroupID:  "myai",
+			Expose:         true,
+		}}},
+		logFn:        func(string) {},
+		client:       &http.Client{Timeout: 5 * time.Second},
+		streamClient: &http.Client{Timeout: 0},
+	}
+
+	body := `{"model":"other/myai/qwen3.5-4b","messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/route/v1/chat/completions", strings.NewReader(body))
+	rr := httptest.NewRecorder()
+	h.handleRoutedForward(rr, req, &RelaySession{UserID: "u-local", UserKey: "klocal"})
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rr.Code, rr.Body.String())
+	}
+	if gotAuth != "" {
+		t.Fatalf("expected empty Authorization header for no-key local upstream, got %q", gotAuth)
+	}
+}

@@ -60,8 +60,13 @@ func containsFormat(formats []string, want string) bool {
 }
 
 // isPassthroughAccountUnavailable 判定透传候选账号是否「不可用」(跳过换号)。
-// 与 handleNvidia 的 IsNvidiaAvailable 口径一致,但通用化:不限制 Provider,
-// 只要 Provider 匹配且启用、有 AccessToken 且配了 BaseURL 即可用。
+// Other 号池支持本地免鉴权大模型,允许 AccessToken 为空;其余 Provider 仍强制要求非空 AccessToken。
 func isPassthroughAccountUnavailable(a *account.Account) bool {
-	return a == nil || !a.Enabled || a.GetAccessToken() == "" || strings.TrimSpace(a.BaseURL) == ""
+	if a == nil || !a.Enabled || strings.TrimSpace(a.BaseURL) == "" {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(a.Provider), "other") {
+		return false
+	}
+	return strings.TrimSpace(a.GetAccessToken()) == ""
 }
