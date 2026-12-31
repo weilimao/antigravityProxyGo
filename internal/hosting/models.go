@@ -40,13 +40,14 @@ type rawClientModelSort struct {
 }
 
 type availableModelsMeta struct {
-	executorModelID  string
-	executorModelKey string
-	executorLabel    string
-	thinkingByEnum   map[string]int
-	thinkingByKey    map[string]int
-	displayByEnum    map[string]string
-	keyByEnum        map[string]string
+	executorModelID   string
+	executorModelKey  string
+	executorLabel     string
+	thinkingByEnum    map[string]int
+	thinkingByKey     map[string]int
+	displayByEnum     map[string]string
+	keyByEnum         map[string]string
+	planExecuteByEnum map[string]string
 }
 
 func isOrchestratorPresetConfig(cfg rawClientModelConfig) bool {
@@ -80,10 +81,11 @@ func buildLabelOrder(sorts []rawClientModelSort, configs []rawClientModelConfig)
 
 func (c *HubClient) fetchAvailableModelsMeta(ctx context.Context, inst *HubInstance) availableModelsMeta {
 	meta := availableModelsMeta{
-		thinkingByEnum: make(map[string]int),
-		thinkingByKey:  make(map[string]int),
-		displayByEnum:  make(map[string]string),
-		keyByEnum:      make(map[string]string),
+		thinkingByEnum:    make(map[string]int),
+		thinkingByKey:     make(map[string]int),
+		displayByEnum:     make(map[string]string),
+		keyByEnum:         make(map[string]string),
+		planExecuteByEnum: make(map[string]string),
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, availableModelsTimeout)
@@ -136,23 +138,30 @@ func (c *HubClient) fetchAvailableModelsMeta(ctx context.Context, inst *HubInsta
 		}
 	}
 
-	// 优先从 Orchestrator 预设模型的 plan-execute-config 实验参数动态解析执行器模型枚举。
+	// 从各模型的 plan-execute-config 实验参数动态解析执行器模型枚举，建立按模型枚举索引并选定默认执行器。
 	for _, key := range keys {
-		if !strings.Contains(strings.ToLower(key), "orchestrator") {
-			continue
-		}
-		exp, ok := resp.Response.Models[key].ModelExperiments.Experiments["plan-execute-config"]
+		m := resp.Response.Models[key]
+		exp, ok := m.ModelExperiments.Experiments["plan-execute-config"]
 		if !ok || strings.TrimSpace(exp.StringValue) == "" {
 			continue
 		}
 		var cfg struct {
 			ExecutionModel string `json:"executionModel"`
 		}
-		if err := json.Unmarshal([]byte(exp.StringValue), &cfg); err == nil && strings.TrimSpace(cfg.ExecutionModel) != "" {
-			meta.executorModelID = strings.TrimSpace(cfg.ExecutionModel)
+		if err := json.Unmarshal([]byte(exp.StringValue), &cfg); err != nil {
+			continue
+		}
+		execID := strings.TrimSpace(cfg.ExecutionModel)
+		if execID == "" {
+			continue
+		}
+		if m.Model != "" {
+			meta.planExecuteByEnum[m.Model] = execID
+		}
+		if meta.executorModelID == "" && strings.Contains(strings.ToLower(key), "orchestrator") {
+			meta.executorModelID = execID
 			meta.executorModelKey = meta.keyByEnum[meta.executorModelID]
 			meta.executorLabel = meta.displayByEnum[meta.executorModelID]
-			break
 		}
 	}
 

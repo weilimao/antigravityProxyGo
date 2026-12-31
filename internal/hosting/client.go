@@ -224,6 +224,7 @@ func (c *HubClient) DispatchTaskWithCommands(ctx context.Context, workspaceURI, 
 	}
 
 	resolvedModel := c.resolveModelForSlashQuery(ctx, inst, modelID)
+	plan := c.resolveDispatchPlan(ctx, inst, resolvedModel, executionModelID)
 
 	// 先批量解析全部斜杠指令再创建 Cascade，避免任一指令失效时遗留空白会话
 	normalizedCmds := NormalizeSlashCommandRefs(slashCmds)
@@ -238,20 +239,7 @@ func (c *HubClient) DispatchTaskWithCommands(ctx context.Context, workspaceURI, 
 
 	// 1. StartCascade 创建绑定 Antigravity Project（或工作区回退）的新 Cascade 会话；
 	// 注意：StartCascade 禁止同时传 workspaceUris 与 projectEnvConfig，传入 projectEnvConfig 时会自动写入 projectId 与对应 workspaceUris
-	startReq := map[string]any{
-		"source": "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
-	}
-	if projectID != "" {
-		startReq["projectEnvConfig"] = map[string]any{
-			"projectId":                 projectID,
-			"defaultProjectEnvironment": map[string]any{},
-		}
-	} else {
-		startReq["workspaceUris"] = []string{targetURI}
-	}
-	if resolvedModel != "" && !strings.HasPrefix(resolvedModel, "MODEL_ALIAS_") {
-		startReq["requestedModel"] = resolvedModel
-	}
+	startReq := buildStartCascadeRequest(projectID, targetURI, resolvedModel, plan)
 	var startResp struct {
 		CascadeID string `json:"cascadeId"`
 	}
@@ -260,6 +248,9 @@ func (c *HubClient) DispatchTaskWithCommands(ctx context.Context, workspaceURI, 
 	}
 	if startResp.CascadeID == "" {
 		return "", fmt.Errorf("StartCascade 未返回 cascadeId")
+	}
+	if plan.planExecute {
+		c.markPlanExecuteAnnotation(ctx, inst, startResp.CascadeID)
 	}
 
 	// 2. 构造消息项（若挂载斜杠指令，则按顺序注入 SlashCommandScopeItem，多项间以空格分隔）
@@ -292,30 +283,7 @@ func (c *HubClient) DispatchTaskWithCommands(ctx context.Context, workspaceURI, 
 	}
 
 	// 3. SendUserCascadeMessage 触发 Agent 自动执行
-	plannerConfig := map[string]any{
-		"requestedModel": buildModelOrAlias(resolvedModel),
-		"conversational": map[string]any{
-			"agenticMode": true,
-			"plannerMode": "CONVERSATIONAL_PLANNER_MODE_DEFAULT",
-		},
-	}
-	resolvedExecutor := strings.TrimSpace(executionModelID)
-	if resolvedExecutor != "" {
-		plannerConfig["planExecuteConfig"] = map[string]any{
-			"executionModel": resolvedExecutor,
-		}
-	}
-	sendReq := map[string]any{
-		"metadata":  map[string]any{"ideName": "antigravity"},
-		"cascadeId": startResp.CascadeID,
-		"items":     items,
-		"cascadeConfig": map[string]any{
-			"plannerConfig": plannerConfig,
-			"executorConfig": map[string]any{
-				"enableTasks": true,
-			},
-		},
-	}
+	sendReq := buildSendCascadeMessageRequest(startResp.CascadeID, items, resolvedModel, plan)
 	if err := c.doRPC(ctx, inst, "SendUserCascadeMessage", sendReq, nil); err != nil {
 		return startResp.CascadeID, fmt.Errorf("SendUserCascadeMessage 失败 (cascadeId=%s): %w", startResp.CascadeID, err)
 	}
