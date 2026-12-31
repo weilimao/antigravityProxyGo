@@ -27,10 +27,12 @@ type quotaWindowSnapshot struct {
 
 // PoolQuotaState 描述指定渠道与模型在当前号池下的聚合配额状态。
 type PoolQuotaState struct {
-	RemainingFraction float64 // 号池聚合剩余比例 [0.0, 1.0]
-	HasHealthy        bool    // 是否存在健康可用账号（且聚合余量 > 0）
-	LongTermExhausted bool    // 无健康账号且并非仅短时瞬态限流（冷却 > 60s / NoQuota / 全池不支持）
-	ResetTime         string  // 可选：窗口级重置时间（仅 GetPoolQuotaWindowState 填充）
+	RemainingFraction  float64 // 号池聚合剩余比例 [0.0, 1.0]（门控与健康口径）
+	HasHealthy         bool    // 是否存在健康可用账号（且聚合余量 > 0）
+	LongTermExhausted  bool    // 无健康账号且并非仅短时瞬态限流（冷却 > 60s / NoQuota / 全池不支持）
+	ResetTime          string  // 可选：窗口级重置时间（仅 GetPoolQuotaWindowState 填充）
+	DisplayFraction    float64 // 可选：整族因他窗归零冷却时，本窗口的展示用平均剩余比例
+	HasDisplayFraction bool    // 为 true 时展示接口应优先使用 DisplayFraction（不影响门控语义）
 }
 
 func clampQuotaFraction(v float64) float64 {
@@ -286,26 +288,67 @@ func (m *Manager) lookupAccountWindowSnapshotLocked(accountID, category, window 
 	return snap, ok
 }
 
-// GetPoolQuotaState 基于号池可用账号与纯内存分族配额快照计算指定渠道与模型的聚合配额状态。
-// 注意：Manager.RWMutex 不可重入，必须在获取 m.RLock() 之前完成所有调用外部加锁方法的操作。
-func (m *Manager) GetPoolQuotaState(channel, modelName string) PoolQuotaState {
-	if m == nil {
-		return PoolQuotaState{}
+// lookupAccountWindowDisplayLocked 返回目标窗口快照，以及同族是否存在明确归零的其他窗口快照。
+// 仅当冷却可由同族另一窗口归零解释时，展示接口才允许回显目标窗口未归零的真实余量。
+func (m *Manager) lookupAccountWindowDisplayLocked(accountID, category, window string) (quotaWindowSnapshot, bool, bool) {
+	if m.categoryWindowQuotas == nil {
+		return quotaWindowSnapshot{}, false, false
 	}
-
-	ch := strings.TrimSpace(channel)
-	if ch == "" {
-		ch = m.GetActiveChannel()
+	accMap := m.categoryWindowQuotas[accountID]
+	if accMap == nil {
+		return quotaWindowSnapshot{}, false, false
 	}
+	winMap := accMap[category]
+	if winMap == nil {
+		return quotaWindowSnapshot{}, false, false
+	}
+	snap, hasSnap := winMap[window]
+	hasExhaustedPeer := false
+	for win, peer := range winMap {
+		if win != window && peer.remainingFraction <= 0 {
+			hasExhaustedPeer = true
+			break
+		}
+	}
+	return snap, hasSnap, hasExhaustedPeer
+}
 
-	candidates := m.GetAvailableAccountsForChannel(ch, modelName)
-	category := m.GetModelCategoryByProvider(ch, modelName)
-	normModel := normalizeCapabilityModel(modelName)
+func accountCooldownForCategoryLocked(acc *Account, ch, category string) int64 {
+	if acc.Cooldowns != nil {
+		if v, ok := acc.Cooldowns[category]; ok {
+			return v
+		}
+		if v, ok := acc.Cooldowns["opencode"]; ok && ch == "opencode" {
+			return v
+		}
+		return 0
+	}
+	return acc.CooldownUntil
+}
+
+func (m *Manager) collectCategoryPoolAccountsLocked(ch, category string) (candidates []*Account, eligible []*Account) {
 	now := time.Now().UnixNano() / int64(time.Millisecond)
+	for _, acc := range m.accounts {
+		if acc == nil || acc.Provider != ch || !acc.Enabled || acc.IsAuthExpired() || acc.NoQuota {
+			continue
+		}
+		if acc.AccessToken == "" && acc.RefreshToken == "" {
+			continue
+		}
+		if category == "argon" && acc.HasArgonBucket != nil && !*acc.HasArgonBucket {
+			continue
+		}
+		eligible = append(eligible, acc)
+		cooldownUntil := accountCooldownForCategoryLocked(acc, ch, category)
+		hasOverages := acc.EnableOverages && acc.Credits != nil && *acc.Credits > 0
+		if cooldownUntil == 0 || now >= cooldownUntil || hasOverages {
+			candidates = append(candidates, acc)
+		}
+	}
+	return candidates, eligible
+}
 
-	m.RLock()
-	defer m.RUnlock()
-
+func (m *Manager) aggregatePoolQuotaStateLocked(ch, category string, candidates []*Account, eligible []*Account, now int64) PoolQuotaState {
 	healthyCount := 0
 	sumFrac := 0.0
 	for _, acc := range candidates {
@@ -339,33 +382,8 @@ func (m *Manager) GetPoolQuotaState(channel, modelName string) PoolQuotaState {
 	}
 
 	// 无健康可用账号时，细分「仅短时瞬态限流（<=60s）」与「长周期真实耗尽/无额/全池不支持」。
-	for _, acc := range m.accounts {
-		if acc == nil || acc.Provider != ch || !acc.Enabled || acc.IsAuthExpired() || acc.NoQuota {
-			continue
-		}
-		if acc.AccessToken == "" && acc.RefreshToken == "" {
-			continue
-		}
-		if normModel != "" {
-			if acc.IsModelMarkedUnsupported(normModel, now) {
-				continue
-			}
-			if known, sup := acc.ExplicitlySupportsModel(normModel); known && !sup {
-				continue
-			}
-		}
-
-		cooldownUntil := int64(0)
-		if acc.Cooldowns != nil {
-			if v, ok := acc.Cooldowns[category]; ok {
-				cooldownUntil = v
-			} else if v, ok := acc.Cooldowns["opencode"]; ok && ch == "opencode" {
-				cooldownUntil = v
-			}
-		} else {
-			cooldownUntil = acc.CooldownUntil
-		}
-
+	for _, acc := range eligible {
+		cooldownUntil := accountCooldownForCategoryLocked(acc, ch, category)
 		if cooldownUntil > now && cooldownUntil-now <= transientCooldownThresholdMs {
 			return PoolQuotaState{
 				RemainingFraction: 0,
@@ -382,31 +400,7 @@ func (m *Manager) GetPoolQuotaState(channel, modelName string) PoolQuotaState {
 	}
 }
 
-// GetPoolQuotaWindowState 按 (channel, modelName, window) 聚合号池对应时间窗口的剩余比例与重置时间。
-// window 为空或 modelName 为空时回退至族级 GetPoolQuotaState，保证未知窗口与 fetchAvailableModels 行为不变。
-// 注意：Manager.RWMutex 不可重入，必须在获取 m.RLock() 之前完成所有调用外部加锁方法的操作。
-func (m *Manager) GetPoolQuotaWindowState(channel, modelName, window string) PoolQuotaState {
-	if m == nil {
-		return PoolQuotaState{}
-	}
-	win := strings.TrimSpace(window)
-	if win == QuotaWindowAll || strings.TrimSpace(modelName) == "" {
-		return m.GetPoolQuotaState(channel, modelName)
-	}
-
-	ch := strings.TrimSpace(channel)
-	if ch == "" {
-		ch = m.GetActiveChannel()
-	}
-
-	candidates := m.GetAvailableAccountsForChannel(ch, modelName)
-	category := m.GetModelCategoryByProvider(ch, modelName)
-	normModel := normalizeCapabilityModel(modelName)
-	now := time.Now().UnixNano() / int64(time.Millisecond)
-
-	m.RLock()
-	defer m.RUnlock()
-
+func (m *Manager) aggregatePoolQuotaWindowStateLocked(ch, category, win string, candidates []*Account, eligible []*Account, now int64) PoolQuotaState {
 	healthyCount := 0
 	sumFrac := 0.0
 	var resetTimes []string
@@ -438,18 +432,59 @@ func (m *Manager) GetPoolQuotaWindowState(channel, modelName, window string) Poo
 	}
 
 	if healthyCount > 0 {
-		if sumFrac > 1.0 {
-			sumFrac = 1.0
-		}
 		return PoolQuotaState{
-			RemainingFraction: math.Round(sumFrac*1e6) / 1e6,
+			RemainingFraction: clampQuotaFraction(sumFrac / float64(healthyCount)),
 			HasHealthy:        true,
 			LongTermExhausted: false,
 			ResetTime:         selectPoolWindowResetTime(resetTimes, now),
 		}
 	}
 
-	// 无健康可用账号时，维持与 GetPoolQuotaState 一致的瞬态/长耗尽判定，并提取匹配账号的窗口 resetTime。
+	// 无健康可用账号时，维持与 GetPoolQuotaState 一致的瞬态/长耗尽判定，并提取匹配账号的窗口 resetTime；
+	// 若全部符合条件账号的冷却均可由同族另一窗口归零解释，则额外计算本窗口展示平均值（不改变门控字段）。
+	displaySum := 0.0
+	displayCount := 0
+	hasUnexplainedCooldown := false
+	for _, acc := range eligible {
+		snap, hasSnap, hasExhaustedPeer := m.lookupAccountWindowDisplayLocked(acc.ID, category, win)
+		if hasSnap && snap.resetTime != "" {
+			resetTimes = append(resetTimes, snap.resetTime)
+		}
+
+		cooldownUntil := accountCooldownForCategoryLocked(acc, ch, category)
+		if cooldownUntil > now && cooldownUntil-now <= transientCooldownThresholdMs {
+			return PoolQuotaState{
+				RemainingFraction: 0,
+				HasHealthy:        false,
+				LongTermExhausted: false,
+			}
+		}
+		if !hasExhaustedPeer {
+			hasUnexplainedCooldown = true
+		} else if hasSnap {
+			displaySum += clampQuotaFraction(snap.remainingFraction)
+			displayCount++
+		}
+	}
+
+	state := PoolQuotaState{
+		RemainingFraction: 0,
+		HasHealthy:        false,
+		LongTermExhausted: true,
+		ResetTime:         selectPoolWindowResetTime(resetTimes, now),
+	}
+	if !hasUnexplainedCooldown && displayCount > 0 {
+		avg := clampQuotaFraction(displaySum / float64(displayCount))
+		if avg > 0 {
+			state.DisplayFraction = avg
+			state.HasDisplayFraction = true
+		}
+	}
+	return state
+}
+
+func (m *Manager) collectModelEligibleAccountsLocked(ch, normModel string, now int64) []*Account {
+	var eligible []*Account
 	for _, acc := range m.accounts {
 		if acc == nil || acc.Provider != ch || !acc.Enabled || acc.IsAuthExpired() || acc.NoQuota {
 			continue
@@ -465,35 +500,108 @@ func (m *Manager) GetPoolQuotaWindowState(channel, modelName, window string) Poo
 				continue
 			}
 		}
+		eligible = append(eligible, acc)
+	}
+	return eligible
+}
 
-		if snap, hasSnap := m.lookupAccountWindowSnapshotLocked(acc.ID, category, win); hasSnap && snap.resetTime != "" {
-			resetTimes = append(resetTimes, snap.resetTime)
-		}
+// GetPoolQuotaStateByCategory 按模型家族类别（gemini / claude / argon）聚合号池配额状态，
+// 避免家族级配额桶与总结接口受硬编码旧模型版本号（如 claude-opus-4-5）的 SupportedModels 过滤影响。
+func (m *Manager) GetPoolQuotaStateByCategory(channel, category string) PoolQuotaState {
+	if m == nil {
+		return PoolQuotaState{}
+	}
+	cat := strings.ToLower(strings.TrimSpace(category))
+	if cat == "" {
+		return PoolQuotaState{}
+	}
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		ch = m.GetActiveChannel()
+	}
+	now := time.Now().UnixNano() / int64(time.Millisecond)
 
-		cooldownUntil := int64(0)
-		if acc.Cooldowns != nil {
-			if v, ok := acc.Cooldowns[category]; ok {
-				cooldownUntil = v
-			} else if v, ok := acc.Cooldowns["opencode"]; ok && ch == "opencode" {
-				cooldownUntil = v
-			}
-		} else {
-			cooldownUntil = acc.CooldownUntil
-		}
+	m.RLock()
+	defer m.RUnlock()
+	candidates, eligible := m.collectCategoryPoolAccountsLocked(ch, cat)
+	return m.aggregatePoolQuotaStateLocked(ch, cat, candidates, eligible, now)
+}
 
-		if cooldownUntil > now && cooldownUntil-now <= transientCooldownThresholdMs {
-			return PoolQuotaState{
-				RemainingFraction: 0,
-				HasHealthy:        false,
-				LongTermExhausted: false,
-			}
-		}
+// GetPoolQuotaWindowStateByCategory 按 (channel, category, window) 聚合号池对应时间窗口的平均剩余比例与重置时间。
+// 用于 retrieveUserQuotaSummary / 429 Mock 等家族级配额展示场景，不依赖具体模型版本探针；
+// window 为空时回退至 GetPoolQuotaStateByCategory。
+func (m *Manager) GetPoolQuotaWindowStateByCategory(channel, category, window string) PoolQuotaState {
+	if m == nil {
+		return PoolQuotaState{}
+	}
+	cat := strings.ToLower(strings.TrimSpace(category))
+	if cat == "" {
+		return PoolQuotaState{}
+	}
+	win := strings.TrimSpace(window)
+	if win == QuotaWindowAll {
+		return m.GetPoolQuotaStateByCategory(channel, cat)
+	}
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		ch = m.GetActiveChannel()
+	}
+	now := time.Now().UnixNano() / int64(time.Millisecond)
+
+	m.RLock()
+	defer m.RUnlock()
+	candidates, eligible := m.collectCategoryPoolAccountsLocked(ch, cat)
+	return m.aggregatePoolQuotaWindowStateLocked(ch, cat, win, candidates, eligible, now)
+}
+
+// GetPoolQuotaState 基于号池可用账号与纯内存分族配额快照计算指定渠道与模型的聚合配额状态。
+// 注意：Manager.RWMutex 不可重入，必须在获取 m.RLock() 之前完成所有调用外部加锁方法的操作。
+func (m *Manager) GetPoolQuotaState(channel, modelName string) PoolQuotaState {
+	if m == nil {
+		return PoolQuotaState{}
 	}
 
-	return PoolQuotaState{
-		RemainingFraction: 0,
-		HasHealthy:        false,
-		LongTermExhausted: true,
-		ResetTime:         selectPoolWindowResetTime(resetTimes, now),
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		ch = m.GetActiveChannel()
 	}
+
+	candidates := m.GetAvailableAccountsForChannel(ch, modelName)
+	category := m.GetModelCategoryByProvider(ch, modelName)
+	normModel := normalizeCapabilityModel(modelName)
+	now := time.Now().UnixNano() / int64(time.Millisecond)
+
+	m.RLock()
+	defer m.RUnlock()
+	eligible := m.collectModelEligibleAccountsLocked(ch, normModel, now)
+	return m.aggregatePoolQuotaStateLocked(ch, category, candidates, eligible, now)
+}
+
+// GetPoolQuotaWindowState 按 (channel, modelName, window) 聚合号池对应时间窗口的剩余比例（健康可用账号平均值）与重置时间。
+// 与桌面端汇总面板 aggregateQuotaUI.ts 平均值口径保持一致，避免多账号之和 >= 1.0 时客户端弹窗恒显 100%。
+// window 为空或 modelName 为空时回退至族级 GetPoolQuotaState（求和钳位），保证未知窗口与 fetchAvailableModels 行为不变。
+// 注意：Manager.RWMutex 不可重入，必须在获取 m.RLock() 之前完成所有调用外部加锁方法的操作。
+func (m *Manager) GetPoolQuotaWindowState(channel, modelName, window string) PoolQuotaState {
+	if m == nil {
+		return PoolQuotaState{}
+	}
+	win := strings.TrimSpace(window)
+	if win == QuotaWindowAll || strings.TrimSpace(modelName) == "" {
+		return m.GetPoolQuotaState(channel, modelName)
+	}
+
+	ch := strings.TrimSpace(channel)
+	if ch == "" {
+		ch = m.GetActiveChannel()
+	}
+
+	candidates := m.GetAvailableAccountsForChannel(ch, modelName)
+	category := m.GetModelCategoryByProvider(ch, modelName)
+	normModel := normalizeCapabilityModel(modelName)
+	now := time.Now().UnixNano() / int64(time.Millisecond)
+
+	m.RLock()
+	defer m.RUnlock()
+	eligible := m.collectModelEligibleAccountsLocked(ch, normModel, now)
+	return m.aggregatePoolQuotaWindowStateLocked(ch, category, win, candidates, eligible, now)
 }

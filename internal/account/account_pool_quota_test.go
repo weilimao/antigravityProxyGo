@@ -239,7 +239,7 @@ func TestPoolQuotaState_WindowIsolationAndResetTime(t *testing.T) {
 		t.Fatalf("expected QuotaWindowAll fallback to 0.2726, got %+v", fallback)
 	}
 
-	// 4. 多启用账号按窗口聚合与最早未来 resetTime 选取（忽略过期 resetTime）
+	// 4. 多启用账号按窗口求平均与最早未来 resetTime 选取（忽略过期 resetTime）
 	mgr.AddAccount(&Account{ID: "peer", Email: "peer@gmail.com", Provider: "antigravity", AccessToken: "ya29.peer", Enabled: true})
 	mgr.UpdateAccountCooldownFromQuota("peer", []QuotaBucket{
 		{Group: "Gemini Models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.30, RemainPercent: 30, ResetTime: secondGemWeeklyReset},
@@ -247,23 +247,84 @@ func TestPoolQuotaState_WindowIsolationAndResetTime(t *testing.T) {
 	})
 	gwMulti := mgr.GetPoolQuotaWindowState("antigravity", "gemini-3.5-flash", QuotaWindowWeekly)
 	g5Multi := mgr.GetPoolQuotaWindowState("antigravity", "gemini-3.5-flash", QuotaWindowFiveHour)
-	if !gwMulti.HasHealthy || math.Abs(gwMulti.RemainingFraction-0.8481) > 1e-6 || gwMulti.ResetTime != secondGemWeeklyReset {
-		t.Fatalf("unexpected multi gemini weekly state: %+v (want frac=0.8481 reset=%s)", gwMulti, secondGemWeeklyReset)
+	if !gwMulti.HasHealthy || math.Abs(gwMulti.RemainingFraction-0.42405) > 1e-6 || gwMulti.ResetTime != secondGemWeeklyReset {
+		t.Fatalf("unexpected multi gemini weekly state: %+v (want frac=0.42405 reset=%s)", gwMulti, secondGemWeeklyReset)
 	}
-	if !g5Multi.HasHealthy || math.Abs(g5Multi.RemainingFraction-0.6726) > 1e-6 || g5Multi.ResetTime != gem5hReset {
-		t.Fatalf("unexpected multi gemini 5h state: %+v (want frac=0.6726 reset=%s)", g5Multi, gem5hReset)
+	if !g5Multi.HasHealthy || math.Abs(g5Multi.RemainingFraction-0.3363) > 1e-6 || g5Multi.ResetTime != gem5hReset {
+		t.Fatalf("unexpected multi gemini 5h state: %+v (want frac=0.3363 reset=%s)", g5Multi, gem5hReset)
 	}
 
-	// 5. 运行时长冷却必须压制陈旧窗口快照（不虚报可用），同时保留真实窗口 resetTime
+	// 4b. 三启用账号余量之和远超 1.0 时，窗口查询仍返回真实平均值（而非钳位 1.0）
+	mgrAvg := NewManager()
+	mgrAvg.Init(t.TempDir())
+	mgrAvg.SetActiveChannel("antigravity")
+	mgrAvg.SetPoolMode(true)
+	t1 := now.Add(119 * time.Hour).Format(time.RFC3339)
+	t2 := now.Add(98 * time.Hour).Format(time.RFC3339)
+	t3 := now.Add(118 * time.Hour).Format(time.RFC3339)
+	mgrAvg.AddAccount(&Account{ID: "u1", Email: "u1@gmail.com", Provider: "antigravity", AccessToken: "ya29.u1", Enabled: true})
+	mgrAvg.AddAccount(&Account{ID: "u2", Email: "u2@gmail.com", Provider: "antigravity", AccessToken: "ya29.u2", Enabled: true})
+	mgrAvg.AddAccount(&Account{ID: "u3", Email: "u3@gmail.com", Provider: "antigravity", AccessToken: "ya29.u3", Enabled: true})
+	mgrAvg.UpdateAccountCooldownFromQuota("u1", []QuotaBucket{{Group: "Gemini Models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.8341, RemainPercent: 83, ResetTime: t1}})
+	mgrAvg.UpdateAccountCooldownFromQuota("u2", []QuotaBucket{{Group: "Gemini Models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.9050, RemainPercent: 91, ResetTime: t2}})
+	mgrAvg.UpdateAccountCooldownFromQuota("u3", []QuotaBucket{{Group: "Gemini Models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.9216, RemainPercent: 92, ResetTime: t3}})
+	gwAvg := mgrAvg.GetPoolQuotaWindowState("antigravity", "gemini-3.5-flash", QuotaWindowWeekly)
+	if !gwAvg.HasHealthy || math.Abs(gwAvg.RemainingFraction-0.8869) > 1e-6 || gwAvg.ResetTime != t2 {
+		t.Fatalf("unexpected 3-account avg gemini weekly state: %+v (want frac=0.8869 reset=%s)", gwAvg, t2)
+	}
+
+	// 5. 运行时长冷却必须压制陈旧窗口快照（不虚报可用也不透出 DisplayFraction），同时保留真实窗口 resetTime
 	mgr.RemoveAccount("peer")
 	mgr.SetAccountCooldown("solo", now.Add(15*time.Minute).UnixNano()/1e6, "claude-opus-4-5")
 	cwCool := mgr.GetPoolQuotaWindowState("antigravity", "claude-opus-4-5", QuotaWindowWeekly)
 	c5Cool := mgr.GetPoolQuotaWindowState("antigravity", "claude-opus-4-5", QuotaWindowFiveHour)
-	if cwCool.HasHealthy || !cwCool.LongTermExhausted || cwCool.RemainingFraction != 0 || cwCool.ResetTime != claudeWeeklyReset {
-		t.Fatalf("expected long cooldown claude weekly exhausted with preserved resetTime, got %+v", cwCool)
+	if cwCool.HasHealthy || !cwCool.LongTermExhausted || cwCool.RemainingFraction != 0 || cwCool.HasDisplayFraction || cwCool.ResetTime != claudeWeeklyReset {
+		t.Fatalf("expected long cooldown claude weekly exhausted without displayFraction, got %+v", cwCool)
 	}
-	if c5Cool.HasHealthy || !c5Cool.LongTermExhausted || c5Cool.RemainingFraction != 0 || c5Cool.ResetTime != claude5hReset {
-		t.Fatalf("expected long cooldown claude 5h exhausted with preserved resetTime, got %+v", c5Cool)
+	if c5Cool.HasHealthy || !c5Cool.LongTermExhausted || c5Cool.RemainingFraction != 0 || c5Cool.HasDisplayFraction || c5Cool.ResetTime != claude5hReset {
+		t.Fatalf("expected long cooldown claude 5h exhausted without displayFraction, got %+v", c5Cool)
+	}
+
+	// 5b. 三启用账号均因 Weekly=0% 冷却且各自 5h=100% 时（且 SupportedModels 仅含 5.5 新版模型、不含 claude-opus-4-5），
+	// 按家族查询 Weekly 保持 0%，5h 透出 DisplayFraction=1.0 且不误标 HasHealthy
+	mgrWin := NewManager()
+	mgrWin.Init(t.TempDir())
+	mgrWin.SetActiveChannel("antigravity")
+	mgrWin.SetPoolMode(true)
+	cwResetLate := now.Add(76 * time.Hour).Format(time.RFC3339)
+	cwResetEarly := now.Add(49 * time.Hour).Format(time.RFC3339)
+	newModels := []string{"claude-opus-5-5-high", "claude-sonnet-5-5-high", "gemini-4-neon-high"}
+	hasArgonFalse := false
+	mgrWin.AddAccount(&Account{ID: "c1", Email: "c1@gmail.com", Provider: "antigravity", AccessToken: "ya29.c1", Enabled: true, SupportedModels: newModels, HasArgonBucket: &hasArgonFalse})
+	mgrWin.AddAccount(&Account{ID: "c2", Email: "c2@gmail.com", Provider: "antigravity", AccessToken: "ya29.c2", Enabled: true, SupportedModels: newModels, HasArgonBucket: &hasArgonFalse})
+	mgrWin.AddAccount(&Account{ID: "c3", Email: "c3@gmail.com", Provider: "antigravity", AccessToken: "ya29.c3", Enabled: true, SupportedModels: newModels, HasArgonBucket: &hasArgonFalse})
+	mgrWin.UpdateAccountCooldownFromQuota("c1", []QuotaBucket{
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.0, RemainPercent: 0, ResetTime: cwResetLate},
+		{Group: "Claude and GPT models", ModelID: "Five Hour Limit Remaining", RemainingFraction: 1.0, RemainPercent: 100},
+	})
+	mgrWin.UpdateAccountCooldownFromQuota("c2", []QuotaBucket{
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.0, RemainPercent: 0, ResetTime: cwResetEarly},
+		{Group: "Claude and GPT models", ModelID: "Five Hour Limit Remaining", RemainingFraction: 1.0, RemainPercent: 100},
+	})
+	mgrWin.UpdateAccountCooldownFromQuota("c3", []QuotaBucket{
+		{Group: "Claude and GPT models", ModelID: "Weekly Limit Remaining", RemainingFraction: 0.0, RemainPercent: 0, ResetTime: cwResetLate},
+		{Group: "Claude and GPT models", ModelID: "Five Hour Limit Remaining", RemainingFraction: 1.0, RemainPercent: 100},
+	})
+	cwZero := mgrWin.GetPoolQuotaWindowStateByCategory("antigravity", "claude", QuotaWindowWeekly)
+	c5Display := mgrWin.GetPoolQuotaWindowStateByCategory("antigravity", "claude", QuotaWindowFiveHour)
+	cFam := mgrWin.GetPoolQuotaState("antigravity", "claude-opus-5-5-high")
+	argonExcluded := mgrWin.GetPoolQuotaStateByCategory("antigravity", "argon")
+	if cwZero.HasHealthy || !cwZero.LongTermExhausted || cwZero.RemainingFraction != 0 || cwZero.HasDisplayFraction || cwZero.ResetTime != cwResetEarly {
+		t.Fatalf("unexpected weekly exhausted claude state: %+v (want reset=%s)", cwZero, cwResetEarly)
+	}
+	if c5Display.HasHealthy || !c5Display.LongTermExhausted || c5Display.RemainingFraction != 0 || !c5Display.HasDisplayFraction || math.Abs(c5Display.DisplayFraction-1.0) > 1e-6 {
+		t.Fatalf("expected 5h displayFraction=1.0 with LongTermExhausted=true, got %+v", c5Display)
+	}
+	if cFam.HasHealthy || !cFam.LongTermExhausted || cFam.RemainingFraction != 0 {
+		t.Fatalf("expected family gate kept exhausted, got %+v", cFam)
+	}
+	if argonExcluded.HasHealthy || !argonExcluded.LongTermExhausted {
+		t.Fatalf("expected argon category to exclude HasArgonBucket=false accounts, got %+v", argonExcluded)
 	}
 
 	// 6. 账号仅存在族级快照而无窗口快照时，窗口查询回退至族级比例

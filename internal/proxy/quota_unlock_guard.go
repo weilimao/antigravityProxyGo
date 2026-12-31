@@ -78,8 +78,8 @@ func (h *ProxyHandler) canUnlockClientQuota(modelID string) bool {
 		return hasHealthyPoolAccount(h.accountMgr.GetAvailableAccountsForChannel(channel, modelID))
 	}
 	// modelID 为空（配额汇总接口等全局校验）：只要任一主流模型家族存在健康可用账号即解锁。
-	for _, probe := range []string{"gemini-3.5-flash", "claude-opus-4-5", "gemini-4-argon-medium"} {
-		if hasHealthyPoolAccount(h.accountMgr.GetAvailableAccountsForChannel(channel, probe)) {
+	for _, cat := range []string{"gemini", "claude", "argon"} {
+		if h.accountMgr.GetPoolQuotaStateByCategory(channel, cat).HasHealthy {
 			return true
 		}
 	}
@@ -125,22 +125,22 @@ func roundQuotaFraction(v float64) float64 {
 	return math.Round(v*1e6) / 1e6
 }
 
-// inferQuotaProbeModelFromLabels 按模型家族优先级从显示名/ID 标签推断用于查询号池状态的探针模型。
+// inferQuotaCategoryFromLabels 按模型家族优先级从显示名/ID 标签推断家族类别（argon / claude / gemini）。
 // 必须先判断 argon 再判断 gemini，避免 "Gemini 4 Argon" 被误归入常规 gemini 家族。
-func inferQuotaProbeModelFromLabels(labels ...string) string {
+func inferQuotaCategoryFromLabels(labels ...string) string {
 	for _, raw := range labels {
 		s := strings.ToLower(strings.TrimSpace(raw))
 		if s == "" {
 			continue
 		}
 		if strings.Contains(s, "argon") {
-			return "gemini-4-argon-medium"
+			return "argon"
 		}
 		if strings.Contains(s, "claude") || strings.Contains(s, "gpt") {
-			return "claude-opus-4-5"
+			return "claude"
 		}
 		if strings.Contains(s, "gemini") {
-			return "gemini-3.5-flash"
+			return "gemini"
 		}
 	}
 	return ""
@@ -161,12 +161,12 @@ func (h *ProxyHandler) resolvePoolQuotaState(modelID string) account.PoolQuotaSt
 	if strings.TrimSpace(modelID) != "" {
 		return h.accountMgr.GetPoolQuotaState(channel, modelID)
 	}
-	// modelID 为空：聚合各主流家族；任一家族健康即返回最大剩余比例，全部长耗尽时标记 LongTermExhausted。
+	// modelID 为空：按家族类别聚合；任一家族健康即返回最大剩余比例，全部长耗尽时标记 LongTermExhausted。
 	var bestHealthy float64
 	hasHealthy := false
 	allLongExhausted := true
-	for _, probe := range []string{"gemini-3.5-flash", "claude-opus-4-5", "gemini-4-argon-medium"} {
-		st := h.accountMgr.GetPoolQuotaState(channel, probe)
+	for _, cat := range []string{"gemini", "claude", "argon"} {
+		st := h.accountMgr.GetPoolQuotaStateByCategory(channel, cat)
 		if st.HasHealthy {
 			hasHealthy = true
 			if st.RemainingFraction > bestHealthy {
@@ -190,9 +190,8 @@ func (h *ProxyHandler) resolvePoolQuotaState(modelID string) account.PoolQuotaSt
 	}
 }
 
-// resolvePoolQuotaWindowState 解析指定模型与时间窗口（weekly / five_hour）在当前代理模式下的聚合配额状态。
-// 当远程中继激活、直连模式、modelID 为空或未识别出时间窗口时，保持与 resolvePoolQuotaState 完全一致的语义。
-func (h *ProxyHandler) resolvePoolQuotaWindowState(modelID, window string) account.PoolQuotaState {
+// resolvePoolQuotaStateByCategory 按模型家族类别解析聚合配额状态（不依赖具体模型版本探针）。
+func (h *ProxyHandler) resolvePoolQuotaStateByCategory(category string) account.PoolQuotaState {
 	if h == nil {
 		return account.PoolQuotaState{}
 	}
@@ -202,10 +201,28 @@ func (h *ProxyHandler) resolvePoolQuotaWindowState(modelID, window string) accou
 	if h.accountMgr == nil || !h.accountMgr.IsPoolModeForActiveChannel() {
 		return account.PoolQuotaState{}
 	}
-	if strings.TrimSpace(modelID) == "" || strings.TrimSpace(window) == account.QuotaWindowAll {
-		return h.resolvePoolQuotaState(modelID)
+	if strings.TrimSpace(category) == "" {
+		return h.resolvePoolQuotaState("")
 	}
-	return h.accountMgr.GetPoolQuotaWindowState(h.getGoogleChannel(), modelID, window)
+	return h.accountMgr.GetPoolQuotaStateByCategory(h.getGoogleChannel(), category)
+}
+
+// resolvePoolQuotaWindowStateByCategory 按模型家族类别与时间窗口（weekly / five_hour）解析聚合配额状态。
+// 远程中继激活、直连模式、category 为空或未识别出时间窗口时，保持与 resolvePoolQuotaStateByCategory 一致的语义。
+func (h *ProxyHandler) resolvePoolQuotaWindowStateByCategory(category, window string) account.PoolQuotaState {
+	if h == nil {
+		return account.PoolQuotaState{}
+	}
+	if h.isRemoteRelayActive() {
+		return account.PoolQuotaState{RemainingFraction: 1.0, HasHealthy: true}
+	}
+	if h.accountMgr == nil || !h.accountMgr.IsPoolModeForActiveChannel() {
+		return account.PoolQuotaState{}
+	}
+	if strings.TrimSpace(category) == "" || strings.TrimSpace(window) == account.QuotaWindowAll {
+		return h.resolvePoolQuotaStateByCategory(category)
+	}
+	return h.accountMgr.GetPoolQuotaWindowStateByCategory(h.getGoogleChannel(), category, window)
 }
 
 // unlockQuotaResponseIfNeeded 对 200 OK 的模型列表与配额汇总响应执行号池可用性感知投影，
@@ -318,9 +335,9 @@ func (h *ProxyHandler) unlockQuotaBucketsPayload(payload map[string]interface{},
 				continue
 			}
 			modelLabel, _ := sMap["model"].(string)
-			probeModel := inferQuotaProbeModelFromLabels(modelLabel, parentHint)
+			category := inferQuotaCategoryFromLabels(modelLabel, parentHint)
 			window := account.InferQuotaWindow(modelLabel, parentHint)
-			state := h.resolvePoolQuotaWindowState(probeModel, window)
+			state := h.resolvePoolQuotaWindowStateByCategory(category, window)
 			used, hasUsed := parseJSONFloatValue(sMap["usedFraction"])
 			if hasUsed {
 				if state.HasHealthy {
@@ -329,9 +346,15 @@ func (h *ProxyHandler) unlockQuotaBucketsPayload(payload map[string]interface{},
 						sMap["usedFraction"] = targetUsed
 						unlocked++
 					}
-				} else if state.LongTermExhausted && used < 0.999 {
-					sMap["usedFraction"] = 1.0
-					unlocked++
+				} else if state.LongTermExhausted {
+					targetUsed := 1.0
+					if state.HasDisplayFraction {
+						targetUsed = roundQuotaFraction(1.0 - state.DisplayFraction)
+					}
+					if math.Abs(used-targetUsed) > 1e-6 {
+						sMap["usedFraction"] = targetUsed
+						unlocked++
+					}
 				}
 			}
 			if curReset, hasReset := sMap["resetTime"].(string); hasReset && state.ResetTime != "" && curReset != state.ResetTime && (state.HasHealthy || state.LongTermExhausted) {
@@ -356,9 +379,14 @@ func (h *ProxyHandler) unlockBucketSlice(buckets []interface{}, groupHint string
 		modelID, _ := bMap["modelId"].(string)
 		displayName, _ := bMap["displayName"].(string)
 		bucketID, _ := bMap["bucketId"].(string)
-		probeModel := inferQuotaProbeModelFromLabels(modelID, groupHint, displayName, bucketID)
 		window := account.InferQuotaWindow(displayName, bucketID, modelID)
-		state := h.resolvePoolQuotaWindowState(probeModel, window)
+		var state account.PoolQuotaState
+		if window == account.QuotaWindowAll && strings.TrimSpace(modelID) != "" {
+			state = h.resolvePoolQuotaState(modelID)
+		} else {
+			category := inferQuotaCategoryFromLabels(modelID, groupHint, displayName, bucketID)
+			state = h.resolvePoolQuotaWindowStateByCategory(category, window)
+		}
 
 		rem, hasRem := parseJSONFloatValue(bMap["remainingFraction"])
 		curReset, hasResetStr := bMap["resetTime"].(string)
@@ -382,8 +410,15 @@ func (h *ProxyHandler) unlockBucketSlice(buckets []interface{}, groupHint string
 			continue
 		}
 		if state.LongTermExhausted {
-			if hasRem && rem > 0 {
-				bMap["remainingFraction"] = 0.0
+			target := 0.0
+			if state.HasDisplayFraction {
+				target = roundQuotaFraction(state.DisplayFraction)
+				if !hasRem || math.Abs(rem-target) > 1e-6 {
+					bMap["remainingFraction"] = target
+					unlocked++
+				}
+			} else if hasRem && rem > 0 {
+				bMap["remainingFraction"] = target
 				unlocked++
 			}
 			if state.ResetTime != "" && (!hasResetStr || curReset != state.ResetTime) {
@@ -404,14 +439,17 @@ func (h *ProxyHandler) buildPoolAwareRetrieveUserQuotaMockResponse(targetPath st
 	if h.isRemoteRelayActive() {
 		return buildRetrieveUserQuotaMockResponse(targetPath, true)
 	}
-	geminiWeekly := h.resolvePoolQuotaWindowState("gemini-3.5-flash", account.QuotaWindowWeekly)
-	geminiFiveHour := h.resolvePoolQuotaWindowState("gemini-3.5-flash", account.QuotaWindowFiveHour)
-	claudeWeekly := h.resolvePoolQuotaWindowState("claude-opus-4-5", account.QuotaWindowWeekly)
-	claudeFiveHour := h.resolvePoolQuotaWindowState("claude-opus-4-5", account.QuotaWindowFiveHour)
+	geminiWeekly := h.resolvePoolQuotaWindowStateByCategory("gemini", account.QuotaWindowWeekly)
+	geminiFiveHour := h.resolvePoolQuotaWindowStateByCategory("gemini", account.QuotaWindowFiveHour)
+	claudeWeekly := h.resolvePoolQuotaWindowStateByCategory("claude", account.QuotaWindowWeekly)
+	claudeFiveHour := h.resolvePoolQuotaWindowStateByCategory("claude", account.QuotaWindowFiveHour)
 
 	bucketRemaining := func(st account.PoolQuotaState) float64 {
 		if st.HasHealthy {
 			return roundQuotaFraction(st.RemainingFraction)
+		}
+		if st.LongTermExhausted && st.HasDisplayFraction {
+			return roundQuotaFraction(st.DisplayFraction)
 		}
 		return 0.0
 	}
