@@ -13,8 +13,9 @@ jobs:
     name: Build Wails App (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest] # 分别在 Windows 和 macOS 镜像中编译
+        os: [windows-latest, macos-15-intel] # 分别在 Windows 和 macOS (Intel 池，避开 arm64 容量拥塞) 镜像中编译
 
     steps:
       - name: Check out Git repository
@@ -65,7 +66,7 @@ jobs:
 
       # macOS 打包流程 (DMG 与 ZIP 包)
       - name: Build and Package (macOS)
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         run: |
           wails build -platform darwin/universal
           
